@@ -142,29 +142,29 @@ One JSON file, `config.json` in the working directory by default (`configPath=<p
 
 #### Global settings
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `monitors` | List\<Monitor\> | `[]` | List of monitors to execute. |
-| `smtpChannels` | List\<SmtpChannel\> | `[]` | Email notification targets. |
-| `webhookChannels` | List\<WebhookChannel\> | `[]` | HTTP webhook notification targets. |
-| `statusPages` | List\<StatusPage\> | `[]` | Status page definitions. |
-| `retentionDays` | Int | `365` | Days to keep check history in SQLite. Old records purged daily at 00:00 UTC. |
-| `flappingThreshold` | Int | `3` | Consecutive failures required before firing a DOWN alert. |
-| `heartbeatGapMinutesThreshold` | Int | `2` | Minimum gap between heartbeats reported as downtime or pause. |
-| `dataDir` | String | `"./data"` | Directory for SQLite database (`argos.db`). Created if missing. |
-| `webHost` | String | `"0.0.0.0"` | Bind interface for Ktor web server. |
-| `webPort` | Int | `8080` | Port for Ktor web server. |
+| Field                          | Type                   | Default     | Description                                                     |
+|--------------------------------|------------------------|-------------|-----------------------------------------------------------------|
+| `monitors`                     | List\<Monitor\>        | `[]`        | List of monitors to execute.                                    |
+| `smtpChannels`                 | List\<SmtpChannel\>    | `[]`        | Email notification targets.                                     |
+| `webhookChannels`              | List\<WebhookChannel\> | `[]`        | HTTP webhook notification targets.                              |
+| `statusPages`                  | List\<StatusPage\>     | `[]`        | Status page definitions.                                        |
+| `retentionDays`                | Int                    | `365`       | Days to keep check history in SQLite. Old records purged daily. |
+| `flappingThreshold`            | Int                    | `3`         | Consecutive failures required before firing a DOWN alert.       |
+| `heartbeatGapMinutesThreshold` | Int                    | `2`         | Minimum gap between heartbeats reported as downtime or pause.   |
+| `dataDir`                      | String                 | `"./data"`  | Directory for SQLite database (`argos.db`). Created if missing. |
+| `webHost`                      | String                 | `"0.0.0.0"` | Bind interface for Ktor web server.                             |
+| `webPort`                      | Int                    | `8080`      | Port for Ktor web server.                                       |
 
 #### `monitors[]`
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `id` | String | required | `[A-Za-z0-9_.-]`, 1–64 chars, unique. History key (renaming orphans history). |
-| `name` | String | required | Display name on status pages and in alerts. |
-| `intervalSeconds` | Int | required | Execution interval (> 0). Aligned to the epoch grid. |
-| `timeoutSeconds` | Int | required | Timeout (> 0 and < `intervalSeconds`). Covers connection and DNS resolution. |
-| `check` | Object | required | Check configuration (`http`, `tcp`, `ping`, or `dns`). |
-| `notificationChannelIds` | List\<String\>? | `null` | Target channel IDs. `null` = all channels; `[]` = status-page only. |
+| Field                    | Type            | Default  | Description                                                                   |
+|--------------------------|-----------------|----------|-------------------------------------------------------------------------------|
+| `id`                     | String          | required | `[A-Za-z0-9_.-]`, 1–64 chars, unique. History key (renaming orphans history). |
+| `name`                   | String          | required | Display name on status pages and in alerts.                                   |
+| `intervalSeconds`        | Int             | required | Pause between two checks (> 0); the check's own duration adds to the period.  |
+| `timeoutSeconds`         | Int             | required | Timeout (> 0 and < `intervalSeconds`). Covers connection and DNS resolution.  |
+| `check`                  | Object          | required | Check configuration (`http`, `tcp`, `ping`, or `dns`).                        |
+| `notificationChannelIds` | List\<String\>? | `null`   | Target channel IDs. `null` = all channels; `[]` = status-page only.           |
 
 #### `check` types
 
@@ -214,7 +214,10 @@ Server-side rendered HTML status page (`kotlinx.html`):
 
 ## Behaviour
 
-**Scheduling & Checks.** Monitors run on an epoch-aligned grid (multiples of `intervalSeconds`). Checks for a single monitor never overlap — if a check is still in flight, the next tick is skipped. Missed checks during pauses are not caught up. Latencies are measured with `System.nanoTime()` with sub-millisecond precision. ICMP checks call `/usr/bin/ping` (iputils) unprivileged; if missing, ping checks fail.
+**Scheduling & Checks.** Every monitor runs in its own loop: first check right at startup, then every `intervalSeconds`.
+Checks of one monitor never overlap, and checks missed during a pause are not caught up. Latencies are measured with
+`System.nanoTime()` with sub-millisecond precision. ICMP checks call `/usr/bin/ping` (iputils) unprivileged; if missing,
+ping checks fail.
 
 **Alert delivery & Resilience.** Check results and triggered alerts are committed in a single atomic SQLite transaction (`pending_alert`). Flapping protection triggers DOWN after `flappingThreshold` consecutive failures; recovery notices include outage duration. Notifications dispatch across channels in parallel with four retry attempts (10/30/60 s pauses). Incomplete deliveries remain in SQLite and retry every 5 minutes and on restart; alerts older than 24 h are pruned.
 
@@ -272,4 +275,5 @@ sudo systemctl daemon-reload && sudo systemctl enable --now argos.service
 
 ## Not in scope (deliberately)
 
-No login/session authentication or mutation API, no runtime configuration hot-reload, no Docker target, no TLS in the web server, and no scheduler tick replay or jitter.
+No login/session authentication or mutation API, no runtime configuration hot-reload, no Docker target, no TLS in the
+web server, and no catch-up of missed checks or jitter.

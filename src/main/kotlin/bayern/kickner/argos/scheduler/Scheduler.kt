@@ -3,42 +3,30 @@ package bayern.kickner.argos.scheduler
 import bayern.kickner.argos.checks.executeCheck
 import bayern.kickner.argos.config.AppConfig
 import bayern.kickner.argos.config.MonitorConfig
-import bayern.kickner.argos.db.CheckHistoryEntry
-import bayern.kickner.argos.db.PendingAlert
-import bayern.kickner.argos.db.deleteAlert
-import bayern.kickner.argos.db.deleteHistoryOlderThan
-import bayern.kickner.argos.db.failingSince
-import bayern.kickner.argos.db.keepAlertChannels
-import bayern.kickner.argos.db.latestResults
-import bayern.kickner.argos.db.pendingAlertById
-import bayern.kickner.argos.db.pendingAlerts
-import bayern.kickner.argos.db.recordCheck
+import bayern.kickner.argos.db.*
 import bayern.kickner.argos.formatUtc
-import bayern.kickner.argos.notify.MonitorEvent
-import bayern.kickner.argos.notify.MonitorRuntimeState
-import bayern.kickner.argos.notify.NotificationDispatcher
-import bayern.kickner.argos.notify.TriggerDecision
-import bayern.kickner.argos.notify.evaluateTrigger
-import bayern.kickner.argos.notify.stateFromHistory
+import bayern.kickner.argos.notify.*
+import bayern.kickner.argos.repeatEvery
 import bayern.kickner.argos.rethrowCancellation
 import bayern.kickner.argos.selfmonitor.writeHeartbeat
 import bayern.kickner.klogger.KLogger
 import bayern.kickner.klogger.staticLog
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.jetbrains.exposed.v1.jdbc.Database
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "Scheduler"
-private const val HEARTBEAT_INTERVAL_SECONDS = 30L
-private const val CLEANUP_INTERVAL_SECONDS = 86_400L
+val HEARTBEAT_INTERVAL = 30.seconds
+private val CLEANUP_INTERVAL = 1.days
 
 /** How often alerts whose delivery failed are retried while the process runs. */
-const val ALERT_RETRY_INTERVAL_SECONDS = 300L
+val ALERT_RETRY_INTERVAL = 5.minutes
 
 /** Queued alerts older than this are dropped instead of re-delivered: yesterday's DOWN is noise, not news. */
 val PENDING_ALERT_MAX_AGE: Duration = Duration.ofHours(24)
@@ -47,17 +35,16 @@ val PENDING_ALERT_MAX_AGE: Duration = Duration.ofHours(24)
 private data class AlertText(val event: MonitorEvent, val subject: String, val body: String)
 
 /**
- * Epoch-aligned periodic scheduler that runs due checks, writes heartbeats, cleans up old history and
- * re-delivers queued alerts.
+ * Runs every monitor in its own loop (check, then sleep the rest of its interval), writes heartbeats, cleans up
+ * old history and re-delivers queued alerts.
  *
- * Missed ticks are never replayed: after a pause every monitor runs once and re-joins the grid.
- * A monitor whose previous check is still running skips the tick, so checks of one monitor never overlap.
- * Alert delivery runs in [notificationScope], detached from the check, so a slow SMTP server neither blocks
- * the next check nor is cancelled together with the checks on shutdown.
+ * A monitor's checks never overlap because its loop is sequential; missed runs are not caught up. Alert delivery
+ * runs in [notificationScope], detached from the check, so a slow SMTP server neither blocks the next check nor
+ * is cancelled together with the checks on shutdown.
  *
  * @property config Application configuration.
  * @property database Database connection.
- * @property scope Scope for the ticker and the checks; cancelled first on shutdown.
+ * @property scope Scope for the monitor and housekeeping loops; cancelled first on shutdown.
  * @property notificationScope Scope for alert deliveries; drained (with a timeout) on shutdown.
  * @property notificationDispatcher Dispatcher for routing alert notifications.
  */
@@ -69,7 +56,9 @@ class Scheduler(
     private val notificationDispatcher: NotificationDispatcher
 ) {
     private val runtimeState = ConcurrentHashMap<String, MonitorRuntimeState>()
-    private val inFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Wall-clock time of the previous heartbeat; a much later next one means the process was suspended. */
+    private var lastHeartbeat: Instant = Instant.now()
 
     /** IDs of queued alerts with a delivery in progress, so the periodic retry never sends them a second time. */
     private val deliveringAlerts: MutableSet<Long> = ConcurrentHashMap.newKeySet()
@@ -91,76 +80,36 @@ class Scheduler(
     }
 
     /**
-     * Starts the background scheduler loop with second-aligned drift compensation.
+     * Starts the monitor loops and the housekeeping loops. Every monitor runs once right away: a restart must
+     * not leave an outage undetected until its next interval.
      */
     fun start() {
-        scope.launch {
-            var lastTick = epochSecond()
-            val tracker = DueTracker(config.monitors, lastTick)
-            var nextHeartbeat = lastTick + HEARTBEAT_INTERVAL_SECONDS
-            var nextCleanup = lastTick
-            // First pass right away: it re-delivers what the previous process left behind
-            var nextAlertRetry = lastTick
-
-            while (isActive) {
-                val now = epochSecond()
-
-                // A single failing tick must never end monitoring for good; log it and carry on with the next second
-                runCatching {
-                    when (val gap = classifyTickGap(lastTick, now, config.heartbeatGapMinutesThreshold)) {
-                        TickGap.None -> Unit
-                        is TickGap.Paused -> {
-                            staticLog(KLogger.Level.WARN, TAG) { "Scheduler paused for ${gap.seconds} s (process suspended or clock jumped forward); resuming without replaying missed checks." }
-                            if (gap.notify) notificationScope.launch { notifyPause(lastTick, now) }
-                        }
-                        is TickGap.ClockJumpedBack -> {
-                            staticLog(KLogger.Level.WARN, TAG) { "Clock jumped backwards by ${gap.seconds} s; re-aligning schedule." }
-                            tracker.realign(now)
-                            nextHeartbeat = now + HEARTBEAT_INTERVAL_SECONDS
-                            nextCleanup = nextAlignedSecond(now + 1, CLEANUP_INTERVAL_SECONDS)
-                            nextAlertRetry = now + ALERT_RETRY_INTERVAL_SECONDS
-                        }
-                    }
-
-                    tracker.due(now).forEach { monitor -> launchCheck(monitor) }
-
-                    if (now >= nextHeartbeat) {
-                        scope.launch { writeHeartbeat(database, Instant.ofEpochSecond(now)) }
-                        nextHeartbeat = now + HEARTBEAT_INTERVAL_SECONDS
-                    }
-                    if (now >= nextCleanup) {
-                        scope.launch { cleanupOldHistory() }
-                        nextCleanup = nextAlignedSecond(now + 1, CLEANUP_INTERVAL_SECONDS)
-                    }
-                    if (now >= nextAlertRetry) {
-                        scope.launch { redeliverPendingAlerts() }
-                        nextAlertRetry = now + ALERT_RETRY_INTERVAL_SECONDS
-                    }
-                }.rethrowCancellation().onFailure {
-                    staticLog(KLogger.Level.ERROR, TAG) { "Tick failed, continuing: ${it::class.simpleName}: ${it.message}" }
-                }
-
-                lastTick = now
-                delay(millisUntilNextSecond())
-            }
+        config.monitors.forEach { monitor ->
+            scope.repeatEvery(monitor.intervalSeconds.seconds, "Monitor '${monitor.id}'") { runCheck(monitor) }
         }
+        scope.repeatEvery(HEARTBEAT_INTERVAL, "Heartbeat") { heartbeat() }
+        scope.repeatEvery(CLEANUP_INTERVAL, "Retention cleanup") { cleanupOldHistory() }
+        // First pass right away: it re-delivers what the previous process left behind
+        scope.repeatEvery(ALERT_RETRY_INTERVAL, "Alert redelivery") { redeliverPendingAlerts() }
     }
 
-    private fun launchCheck(monitor: MonitorConfig) {
-        val started = inFlight.add(monitor.id)
-        if (started.not()) {
-            staticLog(KLogger.Level.WARN, TAG) { "Monitor '${monitor.id}': previous check still running, skipping this tick." }
-            return
+    /**
+     * Writes a heartbeat. The loop runs on the monotonic clock, so a wall-clock gap beyond the interval means the
+     * process was suspended (or the clock jumped forward); at [AppConfig.heartbeatGapMinutesThreshold] it is reported.
+     */
+    internal suspend fun heartbeat(now: Instant = Instant.now()) {
+        val previous = lastHeartbeat
+        lastHeartbeat = now
+        val pausedSeconds = Duration.between(previous, now).seconds - HEARTBEAT_INTERVAL.inWholeSeconds
+        val report = pausedSeconds >= config.heartbeatGapMinutesThreshold * 60L
+        if (report) {
+            staticLog(
+                KLogger.Level.WARN,
+                TAG
+            ) { "No checks ran for about $pausedSeconds s (process suspended or clock jumped forward); resuming without replaying missed checks." }
+            notificationScope.launch { notifyPause(previous, now) }
         }
-        // Released exactly once, here. Delivery runs in notificationScope, so the monitor is free again as soon
-        // as its result is stored — no early release that a later `finally` could undo for the next check.
-        scope.launch {
-            try {
-                runCheck(monitor)
-            } finally {
-                inFlight.remove(monitor.id)
-            }
-        }
+        writeHeartbeat(database, now)
     }
 
     /**
@@ -236,7 +185,10 @@ class Scheduler(
             staticLog(KLogger.Level.ERROR, TAG) { "Could not update queued alert $id: ${it.message}" }
         }
         if (undelivered.isNotEmpty()) {
-            staticLog(KLogger.Level.ERROR, TAG) { "Alert '${alert.subject}' stays queued for channels $undelivered; next retry in $ALERT_RETRY_INTERVAL_SECONDS s or at the next start." }
+            staticLog(
+                KLogger.Level.ERROR,
+                TAG
+            ) { "Alert '${alert.subject}' stays queued for channels $undelivered; next retry in ${ALERT_RETRY_INTERVAL.inWholeSeconds} s or at the next start." }
         }
     }
 
@@ -293,11 +245,16 @@ class Scheduler(
         return "Recovered. Down since ${formatUtc(downSince)} (${formatDuration(Duration.between(downSince, now))})."
     }
 
-    private suspend fun notifyPause(lastTick: Long, now: Long) {
+    private suspend fun notifyPause(previousHeartbeat: Instant, now: Instant) {
         notificationDispatcher.sendSystemNotification(
             subject = "Argos: scheduler paused",
-            body = "No checks ran between ${formatUtc(Instant.ofEpochSecond(lastTick))} and ${formatUtc(Instant.ofEpochSecond(now))} " +
-                "(${now - lastTick} s) — the process was suspended or the clock jumped forward. Checks resumed normally."
+            body = "No checks ran between ${formatUtc(previousHeartbeat)} and ${formatUtc(now)} " +
+                    "(${
+                        Duration.between(
+                            previousHeartbeat,
+                            now
+                        ).seconds
+                    } s) — the process was suspended or the clock jumped forward. Checks resumed normally."
         )
     }
 
@@ -305,14 +262,11 @@ class Scheduler(
      * Deletes check history rows older than the configured retention period.
      */
     private suspend fun cleanupOldHistory() {
-        val cutoff = Instant.now().minusSeconds(config.retentionDays * CLEANUP_INTERVAL_SECONDS)
+        val cutoff = Instant.now().minus(Duration.ofDays(config.retentionDays.toLong()))
         val deleted = deleteHistoryOlderThan(database, cutoff)
         if (deleted > 0) staticLog(KLogger.Level.INFO, TAG) { "Retention cleanup removed $deleted check results older than $cutoff." }
     }
 
-    private fun epochSecond(): Long = Instant.now().epochSecond
-
-    private fun millisUntilNextSecond(): Long = (1000L - (System.currentTimeMillis() % 1000L)).coerceAtLeast(50L)
 }
 
 /**

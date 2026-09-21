@@ -16,19 +16,14 @@ import io.kotest.matchers.ints.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldMatch
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.mock.MockEngine
-import io.ktor.client.engine.mock.respond
-import io.ktor.client.engine.mock.toByteArray
-import io.ktor.http.HttpStatusCode
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
+import io.ktor.client.*
+import io.ktor.client.engine.mock.*
+import io.ktor.http.*
+import kotlinx.coroutines.*
 import java.net.ServerSocket
 import java.nio.file.Files
-import java.util.Collections
+import java.time.Instant
+import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 
@@ -78,7 +73,11 @@ class SchedulerTest : FunSpec({
         eventually(6.seconds) {
             harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN") // exactly one although the monitor stays DOWN
             pendingAlerts(harness.db.database).shouldBeEmpty()                        // confirmed -> row removed
-            latestResults(harness.db.database, "m1", 10).size shouldBeGreaterThan 1   // next ticks ran: inFlight was released
+            latestResults(
+                harness.db.database,
+                "m1",
+                10
+            ).size shouldBeGreaterThan 1   // the monitor loop went on after the alert
         }
         // A redelivered DOWN would otherwise look like a fresh one; webhooks carry no timestamp of their own
         harness.deliveries.single().substringAfter('|') shouldMatch Regex("Detected at \\d{2}\\.\\d{2}\\.\\d{4} \\d{2}:\\d{2}:\\d{2} UTC\\. .*")
@@ -111,7 +110,7 @@ class SchedulerTest : FunSpec({
         harness.endpointDown.set(true)
         harness.start()
         eventually(6.seconds) { pendingAlerts(harness.db.database).single() }
-        harness.scope.cancel() // stop the ticker so only the explicit passes below touch the queue
+        harness.scope.cancel() // stop the loops so only the explicit passes below touch the queue
 
         harness.endpointDown.set(false)
         // Same window as above: the first delivery may still hold its claim, so fire the five concurrent passes
@@ -120,6 +119,22 @@ class SchedulerTest : FunSpec({
             coroutineScope { repeat(5) { launch { harness.scheduler.redeliverPendingAlerts() } } }
             pendingAlerts(harness.db.database).shouldBeEmpty()
             harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN")
+        }
+        harness.close()
+    }
+
+    test("a heartbeat that arrives late by the gap threshold reports a scheduler pause, a punctual one does not") {
+        val harness = Harness()
+        val start = Instant.now()
+        val threshold = harness.config.heartbeatGapMinutesThreshold * 60L
+
+        harness.scheduler.heartbeat(now = start.plusSeconds(HEARTBEAT_INTERVAL.inWholeSeconds + threshold - 1))
+        delay(300)
+        harness.deliveries.shouldBeEmpty()
+
+        harness.scheduler.heartbeat(now = start.plusSeconds(2 * HEARTBEAT_INTERVAL.inWholeSeconds + 2 * threshold))
+        eventually(3.seconds) {
+            harness.deliveries.single() shouldMatch Regex("SYSTEM\\|No checks ran between .* and .* \\((\\d+) s\\).*")
         }
         harness.close()
     }

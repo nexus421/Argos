@@ -14,7 +14,7 @@ Entry point: `Main.kt`. Packages unter `bayern.kickner.argos`:
 - `checks` — HTTP/TCP/Ping/DNS-Check-Implementierungen
 - `notify` — Trigger-Logik, SMTP/Webhook-Versand
 - `selfmonitor` — Heartbeat, Gap-Detection
-- `scheduler` — Epoch-aligned Ticker
+- `scheduler` — Monitor-Schleifen, Heartbeat, Cleanup, Alert-Redelivery
 - `web` — Ktor-Routing, Basic Auth, Status-Pages
 
 Spec/Plan: `konzept/argos-implementation-plan.md`.
@@ -55,9 +55,12 @@ Gradle-Wrapper verwenden (`./gradlew`), keine System-Gradle-Installation.
   über `db/CheckHistory.kt`, Alert-Queue über `db/PendingAlerts.kt`. `synchronous=NORMAL` ist bewusst (WAL).
 - Blockierende JDK-Netzaufrufe (DNS, Socket, ICMP) nur über `checks/BlockingTimeout.kt`, damit
   `timeoutSeconds` auch die Namensauflösung deckt.
-- Scheduler: erster Check jedes Monitors sofort beim Start, danach Epoch-Grid; kein Nachholen verpasster Ticks
-  (`DueTracker`), kein Overlap pro Monitor (`inFlight` wird genau einmal im `finally` freigegeben); Pausen werden
-  über `classifyTickGap` gemeldet.
+- Scheduler: pro Monitor eine eigene Schleife über `repeatEvery` (`Coroutines.kt`): erster Check sofort beim Start,
+  dann `delay(intervalSeconds)` nach jedem Check (die Check-Dauer addiert sich zur Periode, bewusst so) — kein
+  Wanduhr-Grid, kein Nachholen, kein Overlap (sequenziell). Heartbeat, Cleanup und Alert-Redelivery sind ebenfalls
+  `repeatEvery`-Schleifen; eine Exception
+  im Block wird geloggt und die Schleife läuft weiter, nur Cancellation beendet sie. Pausen (VM-Suspend, Uhrsprung)
+  erkennt `Scheduler.heartbeat` am Wanduhr-Abstand zweier Heartbeats.
 - Config-Validierung ist hart: alles, was den Scheduler crashen oder Alerts still verschlucken könnte,
   lehnt `loadConfig` ab — auch unbekannte Keys (`Unknown field 'x' in path`). Parse-Fehler nie mit JSON-Inhalt
   loggen (Secrets). Ohne gültige Config (oder ohne nutzbares `dataDir`) läuft der Server im Bootstrap-Zustand
@@ -125,4 +128,4 @@ Gradle-Wrapper verwenden (`./gradlew`), keine System-Gradle-Installation.
 - Kein Hot-Reload der Config — Änderung erfordert Neustart.
 - Kein Docker-Support als Zielplattform.
 - Kein TLS im Webserver — Argos läuft hinter einem Reverse-Proxy, der TLS terminiert.
-- Kein Jitter im Scheduler, Bind-Fehler beendet den Prozess.
+- Kein Jitter und kein Wanduhr-Alignment im Scheduler, Bind-Fehler beendet den Prozess.
