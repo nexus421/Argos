@@ -15,8 +15,7 @@ KISS by design: no Docker required, no login or mutation API, no runtime configu
 Requirements: JDK 25 to build (Amazon Corretto is the pinned toolchain; Gradle downloads it if missing) and a Java 25 runtime on Linux for `argos.jar`.
 
 ```bash
-cp config.example.json config.json   # or start without config to use the web builder at /setup
-./gradlew run                        # development: reads ./config.json
+./gradlew run                        # development: reads ./config.json (example below, or build one at /setup)
 ./gradlew build                      # production: build/libs/argos.jar
 java -jar build/libs/argos.jar configPath=/path/to/config.json
 ```
@@ -183,12 +182,12 @@ One JSON file, `config.json` in the working directory by default (`configPath=<p
 
 #### `statusPages[]`
 
-| Field        | Type           | Default  | Description                                                                                                                                                                                                                                                                                         |
-|--------------|----------------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `id`         | String         | required | Path component (`/status/<id>`). `[A-Za-z0-9_.-]`, 1–64 chars, unique.                                                                                                                                                                                                                              |
-| `name`       | String         | required | Heading displayed on status page.                                                                                                                                                                                                                                                                   |
-| `monitorIds` | List\<String\> | required | IDs of monitors displayed on this page.                                                                                                                                                                                                                                                             |
-| `basicAuth`  | Object?        | `null`   | Optional `{ "username": "...", "password": "..." }`. Plain text, like the SMTP passwords — keep `config.json` at `chmod 600`. Protected pages show internal error logs. Up to 0.1.0 this field was `passwordHash` (Argon2); such configs are rejected at start with `Field 'password' is required`. |
+| Field        | Type           | Default  | Description                                                                                                                                                                                                 |
+|--------------|----------------|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `id`         | String         | required | Path component (`/status/<id>`). `[A-Za-z0-9_.-]`, 1–64 chars, unique.                                                                                                                                      |
+| `name`       | String         | required | Heading displayed on status page.                                                                                                                                                                           |
+| `monitorIds` | List\<String\> | required | IDs of monitors displayed on this page.                                                                                                                                                                     |
+| `basicAuth`  | Object?        | `null`   | Optional `{ "username": "...", "password": "..." }`. Plain text, like the SMTP passwords — keep `config.json` at `chmod 600`. Protected pages show internal error logs. Replaces `passwordHash` from 0.1.0. |
 
 ## Web endpoints
 
@@ -223,7 +222,8 @@ Server-side rendered HTML status page (`kotlinx.html`):
 
 **Storage & Concurrency.** SQLite operates in WAL mode with 5 s busy timeout and `synchronous=NORMAL`. Writes are serialized via `Dispatchers.IO.limitedParallelism(1)`, while reads use a separate bounded dispatcher. Database schema version is validated at startup and automatically migrated. The JVM is pinned to UTC.
 
-**Logging.** Application logs to stdout via Klogger; SLF4J warnings (Ktor, HikariCP, Exposed) forward to stdout/journal. Timestamps are formatted in UTC. Passwords, auth hashes, and webhook tokens are never logged.
+**Logging.** Application logs to stdout via Klogger; SLF4J warnings (Ktor, HikariCP, Exposed) forward to stdout/journal.
+Timestamps are formatted in UTC. Passwords and webhook tokens are never logged.
 
 ## Deployment
 
