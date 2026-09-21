@@ -4,15 +4,15 @@ import bayern.kickner.argos.config.AppConfig
 import bayern.kickner.argos.config.MonitorConfig
 import bayern.kickner.argos.config.TcpCheckConfig
 import bayern.kickner.argos.config.WebhookConfig
-import bayern.kickner.argos.db.AppDatabase
-import bayern.kickner.argos.db.connectDatabase
-import bayern.kickner.argos.db.latestResults
-import bayern.kickner.argos.db.pendingAlerts
+import bayern.kickner.argos.db.*
 import bayern.kickner.argos.notify.NotificationDispatcher
+import bayern.kickner.argos.selfmonitor.readLastHeartbeat
 import io.kotest.assertions.nondeterministic.eventually
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.ints.shouldBeGreaterThan
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldMatch
@@ -22,6 +22,7 @@ import io.ktor.http.*
 import kotlinx.coroutines.*
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.time.Duration
 import java.time.Instant
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -120,6 +121,29 @@ class SchedulerTest : FunSpec({
             pendingAlerts(harness.db.database).shouldBeEmpty()
             harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN")
         }
+        harness.close()
+    }
+
+    test("start() runs the heartbeat loop") {
+        val harness = Harness()
+        readLastHeartbeat(harness.db.database).shouldBeNull()
+
+        harness.start()
+
+        eventually(3.seconds) { readLastHeartbeat(harness.db.database).shouldNotBeNull() }
+        harness.close()
+    }
+
+    test("start() runs the retention cleanup: history older than retentionDays is purged") {
+        val harness = Harness()
+        // A monitor that is no longer configured: nothing writes new rows for it, so only the cleanup can empty it
+        val stale = Instant.now().minus(Duration.ofDays(harness.config.retentionDays + 1L))
+        recordCheck(harness.db.database, CheckHistoryEntry("retired", stale, true, 1.0, null), null)
+        latestResults(harness.db.database, "retired", 10).size shouldBe 1
+
+        harness.start()
+
+        eventually(3.seconds) { latestResults(harness.db.database, "retired", 10).shouldBeEmpty() }
         harness.close()
     }
 

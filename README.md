@@ -221,7 +221,10 @@ ping checks fail.
 
 **Alert delivery & Resilience.** Check results and triggered alerts are committed in a single atomic SQLite transaction (`pending_alert`). Flapping protection triggers DOWN after `flappingThreshold` consecutive failures; recovery notices include outage duration. Notifications dispatch across channels in parallel with four retry attempts (10/30/60 s pauses). Incomplete deliveries remain in SQLite and retry every 5 minutes and on restart; alerts older than 24 h are pruned.
 
-**Self-monitoring & Heartbeat.** A heartbeat is written to SQLite every 30 s, at startup, and during clean shutdown. Downtime exceeding `heartbeatGapMinutesThreshold` is reported as an unexpected offline period on the next start. Runtime scheduler pauses (VM suspend, clock jumps) trigger pause alerts. System events go to channels with `systemEvents: true`.
+**Self-monitoring & Heartbeat.** A heartbeat is written to SQLite every 30 s, at startup, and during clean shutdown.
+Downtime exceeding `heartbeatGapMinutesThreshold` is reported as an unexpected offline period on the next start. Runtime
+scheduler pauses (VM suspend, forward clock jumps) trigger pause alerts. System events go to channels with
+`systemEvents: true`.
 
 **Storage & Concurrency.** SQLite operates in WAL mode with 5 s busy timeout and `synchronous=NORMAL`. Writes are serialized via `Dispatchers.IO.limitedParallelism(1)`, while reads use a separate bounded dispatcher. Database schema version is validated at startup and automatically migrated. The JVM is pinned to UTC.
 

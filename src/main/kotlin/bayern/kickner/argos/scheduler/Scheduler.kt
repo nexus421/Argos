@@ -35,8 +35,8 @@ val PENDING_ALERT_MAX_AGE: Duration = Duration.ofHours(24)
 private data class AlertText(val event: MonitorEvent, val subject: String, val body: String)
 
 /**
- * Runs every monitor in its own loop (check, then sleep the rest of its interval), writes heartbeats, cleans up
- * old history and re-delivers queued alerts.
+ * Runs every monitor in its own loop (check, then pause for its interval), writes heartbeats, cleans up old
+ * history and re-delivers queued alerts.
  *
  * A monitor's checks never overlap because its loop is sequential; missed runs are not caught up. Alert delivery
  * runs in [notificationScope], detached from the check, so a slow SMTP server neither blocks the next check nor
