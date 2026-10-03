@@ -3,16 +3,29 @@ package bayern.kickner.argos.web
 import bayern.kickner.argos.config.AppConfig
 import bayern.kickner.argos.config.ConfigError
 import bayern.kickner.argos.config.StatusPageConfig
+import bayern.kickner.argos.config.validateConfigJson
 import bayern.kickner.argos.formatUtc
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.auth.*
 import io.ktor.server.html.*
 import io.ktor.server.http.content.*
+import io.ktor.server.plugins.bodylimit.*
+import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.html.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.security.MessageDigest
+
+/** `{"issues": [...]}` body of `POST /setup/validate`; empty means the submitted config is ready to download. */
+@Serializable
+private data class ValidateResponse(val issues: List<String>)
+
+/** A body larger than the largest imaginable config.json is not a config anymore — reject it before it is parsed. */
+private const val MAX_VALIDATE_BODY_BYTES = 1L * 1024 * 1024
 
 private const val STATUS_PAGE_CSS = """
 :root { color-scheme: light dark; --bg: #fff; --fg: #222; --line: #ddd; --muted: #6b7280; --up: #1a7f37; --down: #b91c1c; }
@@ -52,22 +65,18 @@ fun Application.configureWeb(config: AppConfig?, statusSource: StatusSource, con
     }
 
     routing {
+        // Editor page, its script, stylesheet, favicon and example.json (resources/static)
         staticResources("/setup", "static")
 
-        get("/favicon.ico") {
-            val favicon = javaClass.getResourceAsStream("/static/favicon.svg")?.readBytes()
-            if (favicon != null) {
-                call.respondBytes(favicon, ContentType.Image.SVG)
-            } else {
-                call.respond(HttpStatusCode.NotFound)
-            }
-        }
-        get("/favicon.svg") {
-            val favicon = javaClass.getResourceAsStream("/static/favicon.svg")?.readBytes()
-            if (favicon != null) {
-                call.respondBytes(favicon, ContentType.Image.SVG)
-            } else {
-                call.respond(HttpStatusCode.NotFound)
+        // Stateless: validates a submitted config.json the same way loadConfig() would, without writing or
+        // reading anything server-side. Not a mutation, so it needs neither auth nor bootstrap-mode gating —
+        // it must work precisely when the config is missing or broken, which is when /setup matters most.
+        route("/setup/validate") {
+            // Counts the bytes actually received, so a chunked body without Content-Length is capped too (413)
+            install(RequestBodyLimit) { bodyLimit { MAX_VALIDATE_BODY_BYTES } }
+            post {
+                val issues = validateConfigJson(call.receiveText())
+                call.respondText(Json.encodeToString(ValidateResponse(issues)), ContentType.Application.Json)
             }
         }
 

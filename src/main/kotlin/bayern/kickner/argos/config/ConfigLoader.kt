@@ -76,15 +76,37 @@ fun loadConfig(path: String): ResultOf2<AppConfig, ConfigError> {
     val text = runCatching { file.readText() }
         .getOrElse { return ResultOf2.Failure(ConfigError.Unreadable(it.message ?: it::class.simpleName ?: "unknown")) }
 
+    return when (val parsed = parse(text)) {
+        is Parsed.Error -> ResultOf2.Failure(ConfigError.ParseError(parsed.message))
+        is Parsed.Ok -> {
+            val issues = unknownFieldIssues(parsed.tree) + validate(parsed.config)
+            if (issues.isNotEmpty()) ResultOf2.Failure(ConfigError.ValidationError(issues))
+            else ResultOf2.Success(parsed.config)
+        }
+    }
+}
+
+/**
+ * Validates a config JSON document exactly like [loadConfig], minus the file access — used by
+ * `POST /setup/validate` (see `web/WebModule.kt`), so the setup page shows exactly the issues Argos would
+ * report at startup without a second copy of the rules in JavaScript.
+ */
+internal fun validateConfigJson(text: String): List<String> = when (val parsed = parse(text)) {
+    is Parsed.Error -> listOf("Could not parse JSON: ${parsed.message}")
+    is Parsed.Ok -> unknownFieldIssues(parsed.tree) + validate(parsed.config)
+}
+
+private sealed interface Parsed {
+    data class Ok(val tree: JsonElement, val config: AppConfig) : Parsed
+    data class Error(val message: String) : Parsed
+}
+
+private fun parse(text: String): Parsed {
     val tree = runCatching { json.parseToJsonElement(text) }
-        .getOrElse { return ResultOf2.Failure(ConfigError.ParseError(sanitizeParseMessage(it.message))) }
-    val parsed = runCatching { json.decodeFromJsonElement<AppConfig>(tree) }
-        .getOrElse { return ResultOf2.Failure(ConfigError.ParseError(sanitizeParseMessage(it.message))) }
-
-    val issues = unknownFieldIssues(tree) + validate(parsed)
-    if (issues.isNotEmpty()) return ResultOf2.Failure(ConfigError.ValidationError(issues))
-
-    return ResultOf2.Success(parsed)
+        .getOrElse { return Parsed.Error(sanitizeParseMessage(it.message)) }
+    val config = runCatching { json.decodeFromJsonElement<AppConfig>(tree) }
+        .getOrElse { return Parsed.Error(sanitizeParseMessage(it.message)) }
+    return Parsed.Ok(tree, config)
 }
 
 /**
@@ -96,7 +118,7 @@ private fun sanitizeParseMessage(message: String?): String =
 
 /**
  * Unknown keys are hard errors: a typo such as `basicauth` would otherwise silently fall back to the default —
- * here a public status page. Mirrored 1:1 by `unknownFieldIssues` in static/config-model.js.
+ * here a public status page. Also reachable from the browser via [validateConfigJson] and `POST /setup/validate`.
  */
 private fun unknownFieldIssues(root: JsonElement): List<String> {
     val issues = mutableListOf<String>()
@@ -127,7 +149,8 @@ private fun unknownFieldIssues(root: JsonElement): List<String> {
 /**
  * Validates IDs, numeric ranges, formats and cross references. Every issue is a hard error: a config that
  * passes validation must not be able to crash the scheduler, silently drop notifications or fail a check for
- * a reason that was visible in the file. Mirrored 1:1 by `validate` in static/config-model.js.
+ * a reason that was visible in the file. Also reachable from the browser via [validateConfigJson] and
+ * `POST /setup/validate` — the setup page no longer carries a second copy of these rules.
  */
 private fun validate(config: AppConfig): List<String> {
     val issues = mutableListOf<String>()

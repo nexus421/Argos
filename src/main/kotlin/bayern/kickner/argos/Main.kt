@@ -1,5 +1,6 @@
 package bayern.kickner.argos
 
+import bayern.kickner.argos.checks.PING_BINARY
 import bayern.kickner.argos.checks.clientWithRedirects
 import bayern.kickner.argos.checks.defaultPingBinary
 import bayern.kickner.argos.checks.probeIcmp
@@ -28,7 +29,7 @@ import io.ktor.server.cio.CIO as ServerCIO
 
 private const val TAG = "Main"
 
-/** How long a shutdown waits for alert deliveries in flight. Whatever is not confirmed by then is re-delivered at the next start. */
+/** How long a shutdown waits for alert deliveries in flight (retries included). Whatever still runs then is cancelled. */
 private const val NOTIFICATION_DRAIN_MILLIS = 30_000L
 
 /**
@@ -120,7 +121,7 @@ fun main(args: Array<String>) {
                 val drained = withTimeoutOrNull(NOTIFICATION_DRAIN_MILLIS.milliseconds) {
                     notificationScope.coroutineContext.job.children.toList().joinAll()
                 }
-                if (drained == null) staticLog(KLogger.Level.WARN, TAG) { "Shutdown: alert deliveries still running after ${NOTIFICATION_DRAIN_MILLIS / 1000} s; queued alerts are re-delivered at the next start." }
+                if (drained == null) staticLog(KLogger.Level.WARN, TAG) { "Shutdown: alert deliveries still running after ${NOTIFICATION_DRAIN_MILLIS / 1000} s are cancelled and not sent." }
             }
         }
         notificationScope.cancel()
@@ -149,7 +150,7 @@ private fun warnIfIcmpUnavailable(config: AppConfig) {
     if (pingMonitors.isEmpty()) return
     val binary = defaultPingBinary
     if (binary == null) {
-        staticLog(KLogger.Level.ERROR, TAG) { "No ping binary found — ping monitors ${pingMonitors.map { it.id }} will fail; install iputils-ping." }
+        staticLog(KLogger.Level.ERROR, TAG) { "$PING_BINARY not found — ping monitors ${pingMonitors.map { it.id }} will fail; install iputils-ping." }
         return
     }
     staticLog(KLogger.Level.INFO, TAG) { "Ping binary: $binary" }

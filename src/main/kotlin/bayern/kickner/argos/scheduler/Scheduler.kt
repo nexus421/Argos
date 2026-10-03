@@ -18,29 +18,23 @@ import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.days
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "Scheduler"
 val HEARTBEAT_INTERVAL = 30.seconds
 private val CLEANUP_INTERVAL = 1.days
 
-/** How often alerts whose delivery failed are retried while the process runs. */
-val ALERT_RETRY_INTERVAL = 5.minutes
-
-/** Queued alerts older than this are dropped instead of re-delivered: yesterday's DOWN is noise, not news. */
-val PENDING_ALERT_MAX_AGE: Duration = Duration.ofHours(24)
-
-/** Subject and body of an alert before it is queued. */
+/** Subject and body of an alert. */
 private data class AlertText(val event: MonitorEvent, val subject: String, val body: String)
 
 /**
- * Runs every monitor in its own loop (check, then pause for its interval), writes heartbeats, cleans up old
- * history and re-delivers queued alerts.
+ * Runs every monitor in its own loop (check, then pause for its interval), writes heartbeats and cleans up old
+ * history.
  *
  * A monitor's checks never overlap because its loop is sequential; missed runs are not caught up. Alert delivery
  * runs in [notificationScope], detached from the check, so a slow SMTP server neither blocks the next check nor
- * is cancelled together with the checks on shutdown.
+ * is cancelled together with the checks on shutdown. Alerts are not persisted: the [NotificationDispatcher]
+ * retries each channel a few times and logs the ones it could not reach.
  *
  * @property config Application configuration.
  * @property database Database connection.
@@ -59,10 +53,6 @@ class Scheduler(
 
     /** Wall-clock time of the previous heartbeat; a much later next one means the process was suspended. */
     private var lastHeartbeat: Instant = Instant.now()
-
-    /** IDs of queued alerts with a delivery in progress, so the periodic retry never sends them a second time. */
-    private val deliveringAlerts: MutableSet<Long> = ConcurrentHashMap.newKeySet()
-    private val monitorsById = config.monitors.associateBy { it.id }
 
     /**
      * Current trigger state of a monitor, or null if it has not been evaluated yet.
@@ -89,8 +79,6 @@ class Scheduler(
         }
         scope.repeatEvery(HEARTBEAT_INTERVAL, "Heartbeat") { heartbeat() }
         scope.repeatEvery(CLEANUP_INTERVAL, "Retention cleanup") { cleanupOldHistory() }
-        // First pass right away: it re-delivers what the previous process left behind
-        scope.repeatEvery(ALERT_RETRY_INTERVAL, "Alert redelivery") { redeliverPendingAlerts() }
     }
 
     /**
@@ -113,8 +101,8 @@ class Scheduler(
     }
 
     /**
-     * Executes a single monitor check, evaluates the trigger, stores result and alert atomically and hands the
-     * alert to [notificationScope]. A failing history write is logged but never suppresses the alert.
+     * Executes a single monitor check, evaluates the trigger, stores the result and hands a triggered alert to
+     * [notificationScope]. A failing history write is logged but never suppresses the alert.
      */
     private suspend fun runCheck(monitor: MonitorConfig) {
         val result = executeCheck(monitor.check, monitor.timeoutSeconds)
@@ -124,35 +112,24 @@ class Scheduler(
         val wasDown = runtimeState[monitor.id]?.currentlyDown == true
         val downSince = if (result.success && wasDown) runCatching { failingSince(database, monitor.id) }.rethrowCancellation().getOrNull() else null
 
-        val text = when (transition(monitor.id, result.success)) {
+        val alert = when (transition(monitor.id, result.success)) {
             TriggerDecision.SendDownNotification ->
                 AlertText(MonitorEvent.DOWN, "${monitor.name} is DOWN", "Detected at ${formatUtc(finishedAt)}. ${result.message ?: "No detail provided"}")
             TriggerDecision.SendRecoveryNotification ->
                 AlertText(MonitorEvent.UP, "${monitor.name} is UP again", recoveryBody(downSince, finishedAt))
             TriggerDecision.None -> null
         }
-        val channelIds = monitor.notificationChannelIds ?: notificationDispatcher.allChannelIds
-        val alert = text?.takeIf { channelIds.isNotEmpty() }
-        val queued = alert?.let { PendingAlert(null, monitor.id, it.event.name, it.subject, it.body, channelIds, finishedAt) }
 
         val entry = CheckHistoryEntry(monitor.id, finishedAt, result.success, result.responseTimeMs, result.message)
-        val alertId = runCatching { recordCheck(database, entry, queued) }
+        runCatching { recordCheck(database, entry) }
             .rethrowCancellation()
             .onFailure { staticLog(KLogger.Level.ERROR, TAG) { "Monitor '${monitor.id}': could not store check result: ${it.message}" } }
-            .getOrNull()
-        if (alert == null || queued == null) return
 
-        // Claimed before the delivery coroutine exists, so a redelivery pass that reads the row in between leaves it
-        // alone — and if that pass won the claim first, it delivers and this check must not send a second copy.
-        // With a failed write the alert has no row: it is delivered once, without restart protection.
-        val claimed = alertId == null || deliveringAlerts.add(alertId)
-        if (claimed.not()) return
+        alert ?: return
         notificationScope.launch {
-            try {
-                deliverAlert(queued.copy(id = alertId), monitor, alert.event)
-            } finally {
-                alertId?.let { deliveringAlerts.remove(it) }
-            }
+            notificationDispatcher.sendMonitorNotification(
+                monitor.id, monitor.name, alert.subject, alert.body, alert.event, monitor.notificationChannelIds
+            )
         }
     }
 
@@ -167,77 +144,6 @@ class Scheduler(
             next
         }
         return decision
-    }
-
-    /**
-     * Delivers one alert, then deletes its row or narrows it to the channels that failed. The caller owns the
-     * [deliveringAlerts] marker.
-     */
-    private suspend fun deliverAlert(alert: PendingAlert, monitor: MonitorConfig, event: MonitorEvent) {
-        val undelivered = notificationDispatcher.sendMonitorNotification(
-            monitor.id, monitor.name, alert.subject, alert.body, event, alert.channelIds
-        )
-        val id = alert.id ?: return
-
-        runCatching {
-            if (undelivered.isEmpty()) deleteAlert(database, id) else keepAlertChannels(database, id, alert.channelIds.filter { it in undelivered })
-        }.rethrowCancellation().onFailure {
-            staticLog(KLogger.Level.ERROR, TAG) { "Could not update queued alert $id: ${it.message}" }
-        }
-        if (undelivered.isNotEmpty()) {
-            staticLog(
-                KLogger.Level.ERROR,
-                TAG
-            ) { "Alert '${alert.subject}' stays queued for channels $undelivered; next retry in ${ALERT_RETRY_INTERVAL.inWholeSeconds} s or at the next start." }
-        }
-    }
-
-    /**
-     * Re-delivers queued alerts. Alerts of one monitor go out in order; one with a delivery in progress is
-     * skipped. Alerts for unknown monitors, unknown events or older than [PENDING_ALERT_MAX_AGE] are dropped
-     * with an error log.
-     */
-    suspend fun redeliverPendingAlerts() {
-        val pending = runCatching { pendingAlerts(database) }
-            .rethrowCancellation()
-            .onFailure { staticLog(KLogger.Level.ERROR, TAG) { "Could not read queued alerts: ${it.message}" } }
-            .getOrElse { return }
-        if (pending.isEmpty()) return
-
-        val now = Instant.now()
-        pending.groupBy { it.monitorId }.values.forEach { alerts ->
-            notificationScope.launch { alerts.forEach { alert -> redeliver(alert, now) } }
-        }
-    }
-
-    private suspend fun redeliver(snapshot: PendingAlert, now: Instant) {
-        val id = snapshot.id ?: return
-        // Taken by a running delivery (a fresh alert or an earlier pass): leave it alone
-        if (deliveringAlerts.add(id).not()) return
-        try {
-            // The snapshot may be stale: the row is gone once a concurrent delivery confirmed it, or narrowed to the open channels
-            val alert = pendingAlertById(database, id) ?: return
-            val monitor = monitorsById[alert.monitorId]
-            val event = MonitorEvent.entries.firstOrNull { it.name == alert.event }
-            val tooOld = Duration.between(alert.createdAt, now) > PENDING_ALERT_MAX_AGE
-
-            if (monitor == null || event == null || tooOld) {
-                val reason = when {
-                    monitor == null -> "its monitor is no longer configured"
-                    event == null -> "its event '${alert.event}' is unknown"
-                    else -> "it is older than ${PENDING_ALERT_MAX_AGE.toHours()} h"
-                }
-                staticLog(KLogger.Level.ERROR, TAG) { "Dropping queued alert '${alert.subject}' (monitor '${alert.monitorId}', queued ${alert.createdAt}): $reason." }
-                runCatching { deleteAlert(database, id) }.rethrowCancellation()
-                    .onFailure { staticLog(KLogger.Level.ERROR, TAG) { "Could not delete queued alert $id: ${it.message}" } }
-                return
-            }
-
-            staticLog(KLogger.Level.INFO, TAG) { "Re-delivering queued alert '${alert.subject}' (queued ${alert.createdAt}) to ${alert.channelIds}." }
-            deliverAlert(alert, monitor, event)
-        } finally {
-            deliveringAlerts.remove(id)
-        }
     }
 
     private fun recoveryBody(downSince: Instant?, now: Instant): String {

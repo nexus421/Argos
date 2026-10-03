@@ -4,6 +4,7 @@ import bayern.kickner.argos.config.AppConfig
 import bayern.kickner.argos.config.SmtpConfig
 import bayern.kickner.argos.config.WebhookConfig
 import bayern.kickner.klogger.KLogger
+import io.kotest.assertions.nondeterministic.eventually
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
@@ -21,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
 
 private fun smtp(id: String, systemEvents: Boolean = true) =
     SmtpConfig(id, "h", 25, "u", "p", "a@b", listOf("x@y"), systemEvents = systemEvents)
@@ -51,11 +53,10 @@ class NotificationDispatcherTest : FunSpec({
 
     test("null channel list notifies every channel, including systemEvents=false ones") {
         val recorder = Recorder()
-        val undelivered = recorder.dispatcher().sendMonitorNotification("m1", "API", "API is DOWN", "detail", MonitorEvent.DOWN, channelIds = null)
+        recorder.dispatcher().sendMonitorNotification("m1", "API", "API is DOWN", "detail", MonitorEvent.DOWN, channelIds = null)
 
         recorder.mails shouldContainExactlyInAnyOrder listOf("mail-a:API is DOWN", "mail-sys-off:API is DOWN")
         recorder.hooks.map { it.first } shouldContainExactlyInAnyOrder listOf("hook-a", "hook-sys-off")
-        undelivered.shouldBeEmpty()
     }
 
     test("empty channel list notifies nobody") {
@@ -92,14 +93,13 @@ class NotificationDispatcherTest : FunSpec({
         recorder.hooks.map { it.first } shouldContainExactly listOf("hook-a")
     }
 
-    test("a failing channel does not prevent delivery to the others and is reported as undelivered") {
+    test("a failing channel does not prevent delivery to the others") {
         val recorder = Recorder()
         val failingMail: (SmtpConfig, String, String) -> Unit = { _, _, _ -> throw IllegalStateException("smtp down") }
 
-        val undelivered = recorder.dispatcher(failingMail).sendSystemNotification("Argos started", "b")
+        recorder.dispatcher(failingMail).sendSystemNotification("Argos started", "b")
 
         recorder.hooks.map { it.first } shouldContainExactly listOf("hook-a")
-        undelivered shouldBe setOf("mail-a")
     }
 
     test("a channel that fails once is retried after the configured delay and then counts as delivered") {
@@ -107,24 +107,28 @@ class NotificationDispatcherTest : FunSpec({
         val flaky: (SmtpConfig, String, String) -> Unit = { _, _, _ -> if (calls.incrementAndGet() == 1) throw IllegalStateException("smtp hiccup") }
         val recorder = Recorder()
 
-        val undelivered = recorder.dispatcher(flaky, retryDelaysMillis = listOf(50L))
+        recorder.dispatcher(flaky, retryDelaysMillis = listOf(50L))
             .sendMonitorNotification("m1", "API", "s", "b", MonitorEvent.DOWN, channelIds = listOf("mail-a"))
 
         calls.get() shouldBe 2
-        undelivered.shouldBeEmpty()
     }
 
-    test("channels that keep failing are given up after the retry budget and reported as undelivered") {
+    test("channels that keep failing are given up after the retry budget, with one error log line each") {
+        val logged = Collections.synchronizedList(mutableListOf<String>())
+        KLogger.configure { logToCustom { _, _, message -> logged += message } }
         val calls = AtomicInteger()
         val dead: (SmtpConfig, String, String) -> Unit = { _, _, _ -> calls.incrementAndGet(); throw IllegalStateException("smtp down") }
         val recorder = Recorder()
 
-        val undelivered = recorder.dispatcher(dead, retryDelaysMillis = listOf(20L, 20L))
+        recorder.dispatcher(dead, retryDelaysMillis = listOf(20L, 20L))
             .sendMonitorNotification("m1", "API", "s", "b", MonitorEvent.DOWN, channelIds = null)
 
-        undelivered shouldBe setOf("mail-a", "mail-sys-off")
         calls.get() shouldBe 2 * 3 // two mail channels, one attempt plus two retries each
         recorder.hooks.map { it.first } shouldContainExactlyInAnyOrder listOf("hook-a", "hook-sys-off")
+        eventually(2.seconds) {
+            val givenUp = logged.filter { it.contains("giving up") }.map { it.substringBefore(" for API") }
+            givenUp shouldContainExactlyInAnyOrder listOf("SMTP 'mail-a'", "SMTP 'mail-sys-off'")
+        }
     }
 
     test("channels are addressed in parallel, so a slow channel does not delay the others") {

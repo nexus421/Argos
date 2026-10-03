@@ -7,6 +7,7 @@ import bayern.kickner.argos.config.WebhookConfig
 import bayern.kickner.argos.db.*
 import bayern.kickner.argos.notify.NotificationDispatcher
 import bayern.kickner.argos.selfmonitor.readLastHeartbeat
+import bayern.kickner.klogger.KLogger
 import io.kotest.assertions.nondeterministic.eventually
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -67,60 +68,32 @@ private class Harness(port: Int = freePort()) {
 
 class SchedulerTest : FunSpec({
 
-    test("a DOWN alert is queued with the result, delivered once, then removed; the monitor is released for the next tick") {
+    test("a DOWN alert is delivered once although the monitor stays DOWN; the monitor is released for the next tick") {
         val harness = Harness()
         harness.start()
 
         eventually(6.seconds) {
-            harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN") // exactly one although the monitor stays DOWN
-            pendingAlerts(harness.db.database).shouldBeEmpty()                        // confirmed -> row removed
-            latestResults(
-                harness.db.database,
-                "m1",
-                10
-            ).size shouldBeGreaterThan 1   // the monitor loop went on after the alert
+            harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN")
+            latestResults(harness.db.database, "m1", 10).size shouldBeGreaterThan 1 // the monitor loop went on after the alert
         }
-        // A redelivered DOWN would otherwise look like a fresh one; webhooks carry no timestamp of their own
         harness.deliveries.single().substringAfter('|') shouldMatch Regex("Detected at \\d{2}\\.\\d{2}\\.\\d{4} \\d{2}:\\d{2}:\\d{2} UTC\\. .*")
         harness.close()
     }
 
-    test("an alert whose delivery failed stays queued and is delivered by the next redelivery pass") {
+    test("an alert that cannot be delivered is logged and not sent again later") {
+        val logged = Collections.synchronizedList(mutableListOf<String>())
+        KLogger.configure { logToCustom { _, _, message -> logged += message } }
         val harness = Harness()
         harness.endpointDown.set(true)
         harness.start()
 
         eventually(6.seconds) {
-            pendingAlerts(harness.db.database).single().channelIds shouldBe listOf("hook")
+            logged.filter { it.contains("Webhook 'hook'") && it.contains("giving up") }.size shouldBe 1
         }
+        harness.endpointDown.set(false)
+        delay(2_000) // several more ticks with the monitor still DOWN
+
         harness.deliveries.shouldBeEmpty()
-
-        harness.endpointDown.set(false)
-        // The failed delivery releases its claim on the alert only after narrowing the row, and a pass that arrives
-        // in that window skips the alert by design — so keep triggering passes, as the periodic retry does.
-        eventually(6.seconds) {
-            harness.scheduler.redeliverPendingAlerts()
-            harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN")
-            pendingAlerts(harness.db.database).shouldBeEmpty()
-        }
-        harness.close()
-    }
-
-    test("concurrent redelivery passes over the same queued alert deliver it exactly once") {
-        val harness = Harness()
-        harness.endpointDown.set(true)
-        harness.start()
-        eventually(6.seconds) { pendingAlerts(harness.db.database).single() }
-        harness.scope.cancel() // stop the loops so only the explicit passes below touch the queue
-
-        harness.endpointDown.set(false)
-        // Same window as above: the first delivery may still hold its claim, so fire the five concurrent passes
-        // until one round gets through — the "exactly one DOWN" assertion is what proves the claim logic.
-        eventually(6.seconds) {
-            coroutineScope { repeat(5) { launch { harness.scheduler.redeliverPendingAlerts() } } }
-            pendingAlerts(harness.db.database).shouldBeEmpty()
-            harness.deliveries.map { it.substringBefore('|') } shouldBe listOf("DOWN")
-        }
         harness.close()
     }
 
@@ -138,7 +111,7 @@ class SchedulerTest : FunSpec({
         val harness = Harness()
         // A monitor that is no longer configured: nothing writes new rows for it, so only the cleanup can empty it
         val stale = Instant.now().minus(Duration.ofDays(harness.config.retentionDays + 1L))
-        recordCheck(harness.db.database, CheckHistoryEntry("retired", stale, true, 1.0, null), null)
+        recordCheck(harness.db.database, CheckHistoryEntry("retired", stale, true, 1.0, null))
         latestResults(harness.db.database, "retired", 10).size shouldBe 1
 
         harness.start()

@@ -22,7 +22,10 @@ private const val POOL_SIZE = READ_PARALLELISM + 1
 
 /**
  * Schema version this build expects. Bump it and add a step to [migrations] whenever a table or column changes.
- * Version 1: check_history + self_monitor. Version 2: + pending_alert, schema_version.
+ * Version 1: check_history + self_monitor. Version 2: + schema_version (and pending_alert, the alert queue of
+ * v0.1.0 and earlier). This build no longer creates or reads pending_alert; an existing one is left alone on
+ * purpose — dropping it would need version 3, and v0.1.0 refuses a database at version 3, which would break
+ * rolling back to `argos.jar.old`.
  */
 const val SCHEMA_VERSION = 2
 
@@ -108,7 +111,7 @@ fun connectDatabase(dataDir: String): AppDatabase {
  */
 private fun JdbcTransaction.migrateSchema() {
     val fresh = CheckHistoryTable.exists().not()
-    SchemaUtils.create(SchemaVersionTable, CheckHistoryTable, SelfMonitorTable, PendingAlertTable)
+    SchemaUtils.create(SchemaVersionTable, CheckHistoryTable, SelfMonitorTable)
 
     val stored = SchemaVersionTable.selectAll().firstOrNull()?.get(SchemaVersionTable.version)
     val from = stored ?: if (fresh) SCHEMA_VERSION else 1

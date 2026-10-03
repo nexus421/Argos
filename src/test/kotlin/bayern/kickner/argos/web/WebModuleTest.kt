@@ -13,6 +13,8 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
+import kotlinx.serialization.json.Json
+import java.io.File
 import java.net.URI
 import java.time.Instant
 import java.time.LocalDate
@@ -185,28 +187,15 @@ class WebModuleTest : FunSpec({
 
                 val html = client.get("/setup").bodyAsText()
                 val references = Regex("""(?:src|href)="([^"]+)"""").findAll(html).map { it.groupValues[1] }.toList()
-                references shouldContain "/setup/config-model.js"
                 references shouldContain "/setup/editor.js"
                 references shouldContain "/setup/editor.css"
                 references shouldContain "/setup/favicon.svg"
-                references.forEach { reference ->
+                // External links (the field reference on GitHub) are not served by Argos
+                references.filterNot { URI(it).isAbsolute }.forEach { reference ->
                     val resolved = URI("http://localhost/setup").resolve(reference).path
                     withClue("$reference resolved from /setup as $resolved") { client.get(resolved).status shouldBe HttpStatusCode.OK }
                 }
             }
-        }
-    }
-
-    test("favicon.ico and favicon.svg are served at root with image/svg+xml content type") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            val ico = client.get("/favicon.ico")
-            ico.status shouldBe HttpStatusCode.OK
-            ico.headers["Content-Type"] shouldBe "image/svg+xml"
-
-            val svg = client.get("/favicon.svg")
-            svg.status shouldBe HttpStatusCode.OK
-            svg.headers["Content-Type"] shouldBe "image/svg+xml"
         }
     }
 
@@ -234,6 +223,78 @@ class WebModuleTest : FunSpec({
         testApplication {
             application { configureWeb(config, statusSource) }
             client.get("/").status shouldBe HttpStatusCode.OK
+        }
+    }
+
+    // The setup page (static/editor.js) POSTs its draft config.json here instead of carrying its own copy of
+    // ConfigLoader.validate in JavaScript. Nothing here is ever written or read on the server; see
+    // config/ConfigLoaderTest.kt for the rule-by-rule coverage of validateConfigJson itself.
+    test("POST /setup/validate answers no issues for a config loadConfig would accept") {
+        testApplication {
+            application { configureWeb(config, statusSource) }
+            val response = client.post("/setup/validate") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"monitors":[{"id":"m1","name":"M","intervalSeconds":60,"timeoutSeconds":10,"check":{"type":"tcp","host":"h","port":1}}]}""")
+            }
+            response.status shouldBe HttpStatusCode.OK
+            response.headers["Content-Type"] shouldContain "application/json"
+            response.bodyAsText() shouldBe """{"issues":[]}"""
+        }
+    }
+
+    test("POST /setup/validate reports the same rule violations ConfigLoader.validate would") {
+        testApplication {
+            application { configureWeb(config, statusSource) }
+            val response = client.post("/setup/validate") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"monitors":[{"id":"bad id","name":"M","intervalSeconds":60,"timeoutSeconds":10,"check":{"type":"tcp","host":"h","port":1}}]}""")
+            }
+            response.bodyAsText() shouldContain "Monitor ID 'bad id' must match [A-Za-z0-9_.-] and be 1-64 characters long"
+        }
+    }
+
+    test("POST /setup/validate works in bootstrap mode too — it must, since that is when /setup matters most") {
+        testApplication {
+            application { configureWeb(null, statusSource, ConfigError.FileNotFound("/opt/argos/config.json")) }
+            val response = client.post("/setup/validate") {
+                contentType(ContentType.Application.Json)
+                setBody("{}")
+            }
+            response.status shouldBe HttpStatusCode.OK
+            response.bodyAsText() shouldBe """{"issues":[]}"""
+        }
+    }
+
+    test("POST /setup/validate rejects a body over 1 MiB with 413 instead of parsing it") {
+        testApplication {
+            application { configureWeb(config, statusSource) }
+            val response = client.post("/setup/validate") {
+                contentType(ContentType.Application.Json)
+                setBody("x".repeat(2 * 1024 * 1024))
+            }
+            response.status shouldBe HttpStatusCode.PayloadTooLarge
+        }
+    }
+
+    // editor.js loads this file into the editor; the README shows the same document as its example
+    test("the example served at /setup/example.json is the README example and passes POST /setup/validate, also in bootstrap mode") {
+        val readmeExample = File("README.md").readText()
+            .substringAfter("### Example `config.json`").substringAfter("```json\n").substringBefore("\n```")
+        listOf(config, null).forEach { current ->
+            testApplication {
+                application { configureWeb(current, statusSource) }
+
+                val example = client.get("/setup/example.json")
+                example.status shouldBe HttpStatusCode.OK
+                example.headers["Content-Type"] shouldContain "application/json"
+                Json.parseToJsonElement(example.bodyAsText()) shouldBe Json.parseToJsonElement(readmeExample)
+
+                val response = client.post("/setup/validate") {
+                    contentType(ContentType.Application.Json)
+                    setBody(example.bodyAsText())
+                }
+                response.bodyAsText() shouldBe """{"issues":[]}"""
+            }
         }
     }
 })

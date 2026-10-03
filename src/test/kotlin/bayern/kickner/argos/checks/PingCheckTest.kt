@@ -61,24 +61,6 @@ class PingOutputParsingTest : FunSpec({
     }
 })
 
-class PingBinaryDetectionTest : FunSpec({
-
-    test("uses the first executable candidate") {
-        val binary = fakePing("exit 0")
-        detectPingBinary(candidates = listOf("/nonexistent/ping", binary), path = "") shouldBe binary
-    }
-
-    test("searches PATH when no candidate matches") {
-        val dir = Files.createTempDirectory("fake-ping-dir").toFile()
-        val binary = File(dir, "ping").apply { writeText("#!/bin/sh\nexit 0\n"); setExecutable(true) }
-        detectPingBinary(candidates = emptyList(), path = "/nonexistent:${dir.absolutePath}") shouldBe binary.absolutePath
-    }
-
-    test("yields null when no candidate is executable") {
-        detectPingBinary(candidates = listOf("/nonexistent/ping"), path = "").shouldBeNull()
-    }
-})
-
 class PingBinaryExecutionTest : FunSpec({
 
     test("a replying host is UP with the RTT from the tool") {

@@ -284,4 +284,22 @@ class ConfigLoaderTest : FunSpec({
         issues shouldContain "Status page 'p2': basicAuth.password must not be blank"
         issues.filter { it.contains("'p3'") }.shouldBeEmpty()
     }
+
+    // validateConfigJson backs POST /setup/validate (web/WebModule.kt): the setup page shows only what this
+    // function returns, so it must report exactly what loadConfig would.
+    test("validateConfigJson reports exactly the same issues loadConfig would, for both a valid and an invalid config") {
+        val valid = """{ "monitors": [ ${tcpMonitor("m1")} ] }"""
+        validateConfigJson(valid).shouldBeEmpty()
+
+        val invalid = """{ "monitors": [ ${tcpMonitor("bad id")} ] }"""
+        validateConfigJson(invalid) shouldBe issuesOf(invalid)
+    }
+
+    test("validateConfigJson turns a parse failure into an issue instead of throwing, without echoing the document") {
+        val issues = validateConfigJson("""{ "smtpChannels": [ { "id": "x", "password": "SuperSecret123", "systemEvents": tru } ] }""")
+        issues.shouldExist { it.contains("Could not parse JSON") && it.contains("systemEvents") }
+        val joined = issues.joinToString("\n")
+        joined shouldNotContain "SuperSecret123"
+        joined shouldNotContain "JSON input"
+    }
 })

@@ -7,8 +7,8 @@ import java.util.concurrent.TimeUnit
 /** Extra time the ping process gets beyond `-W` before it is killed (covers process start and name resolution). */
 private const val PING_GRACE_MS = 1000L
 
-/** Well-known locations of iputils ping; PATH is searched afterwards. */
-private val DEFAULT_PING_CANDIDATES = listOf("/usr/bin/ping", "/bin/ping")
+/** iputils ping as Debian installs it (`/bin` is a symlink to `/usr/bin` since Debian 12). */
+const val PING_BINARY = "/usr/bin/ping"
 
 private val rttPattern = Regex("""time[=<]([0-9]+(?:\.[0-9]+)?) ?ms""")
 
@@ -16,24 +16,10 @@ private val rttPattern = Regex("""time[=<]([0-9]+(?:\.[0-9]+)?) ?ms""")
 private val toolPrefixPattern = Regex("""^\S*ping: """)
 
 /**
- * The iputils `ping` executable found once per process, or null. It works without process privileges thanks
- * to its file capability; flags and output are iputils-specific, so Argos ping monitors are Linux-only.
+ * [PING_BINARY] if it is installed, otherwise null. It works without process privileges thanks to its file
+ * capability; flags and output are iputils-specific, so Argos ping monitors are Linux-only.
  */
-val defaultPingBinary: String? by lazy { detectPingBinary() }
-
-/**
- * Finds an executable `ping`.
- *
- * @param candidates Absolute paths tried in order before searching [path].
- * @param path `PATH`-style list of directories to search for `ping`.
- */
-fun detectPingBinary(
-    candidates: List<String> = DEFAULT_PING_CANDIDATES,
-    path: String? = System.getenv("PATH")
-): String? {
-    val fromPath = path.orEmpty().split(File.pathSeparator).filter { it.isNotBlank() }.map { "$it/ping" }
-    return (candidates + fromPath).firstOrNull { File(it).canExecute() }
-}
+val defaultPingBinary: String? by lazy { PING_BINARY.takeIf { File(it).canExecute() } }
 
 /**
  * Pings [config] with [binary].

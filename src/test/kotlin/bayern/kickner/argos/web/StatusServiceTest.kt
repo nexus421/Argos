@@ -32,9 +32,9 @@ class StatusServiceTest : FunSpec({
     test("combines latest stored result with runtime trigger state") {
         val appDatabase = connectDatabase(Files.createTempDirectory("argos-status").toFile().absolutePath)
         val at = Instant.parse("2026-01-01T12:00:00Z")
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", at.minusSeconds(60), false, 1.0, "old failure"), null)
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", at, true, 12.0, null), null)
-        recordCheck(appDatabase.database, CheckHistoryEntry("down", at, false, 5000.0, "Connection refused"), null)
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", at.minusSeconds(60), false, 1.0, "old failure"))
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", at, true, 12.0, null))
+        recordCheck(appDatabase.database, CheckHistoryEntry("down", at, false, 5000.0, "Connection refused"))
         val states = mapOf(
             "up" to MonitorRuntimeState(0, currentlyDown = false),
             "down" to MonitorRuntimeState(3, currentlyDown = true),
@@ -56,9 +56,9 @@ class StatusServiceTest : FunSpec({
         val appDatabase = connectDatabase(Files.createTempDirectory("argos-status").toFile().absolutePath)
         val today = LocalDate.now(ZoneOffset.UTC)
         val noon = today.atTime(12, 0).toInstant(ZoneOffset.UTC)
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon, true, 10.0, null), null)
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon.minus(3, ChronoUnit.DAYS), false, 1.0, "x"), null)
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon.minus(HISTORY_DAYS.toLong(), ChronoUnit.DAYS), true, 1.0, null), null) // just outside
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon, true, 10.0, null))
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon.minus(3, ChronoUnit.DAYS), false, 1.0, "x"))
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", noon.minus(HISTORY_DAYS.toLong(), ChronoUnit.DAYS), true, 1.0, null)) // just outside
         val service = StatusService(config, appDatabase.database, stateOf = { MonitorRuntimeState() })
 
         val history = service.statusesFor(page).first { it.id == "up" }.history
@@ -76,11 +76,11 @@ class StatusServiceTest : FunSpec({
         val appDatabase = connectDatabase(Files.createTempDirectory("argos-status").toFile().absolutePath)
         var now = Instant.parse("2026-01-10T12:00:00Z")
         val service = StatusService(config, appDatabase.database, { MonitorRuntimeState() }) { now }
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", now, true, 10.0, null), null)
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", now, true, 10.0, null))
         service.statusesFor(page).first { it.id == "up" }.history.last() shouldBe DaySummary(LocalDate.parse("2026-01-10"), 1, 0, 10.0)
 
         val later = now.plusSeconds(30)
-        recordCheck(appDatabase.database, CheckHistoryEntry("up", later, false, 1.0, "x"), null)
+        recordCheck(appDatabase.database, CheckHistoryEntry("up", later, false, 1.0, "x"))
         now = now.plusSeconds(59)
         val withinTtl = service.statusesFor(page).first { it.id == "up" }
         withinTtl.lastCheck shouldBe later                                                      // live

@@ -8,14 +8,15 @@
 
 **Argos**: a lightweight, self-hosted JVM infrastructure and service monitoring system distributed as a single executable Fat JAR. Argos runs scheduled multi-protocol health checks (HTTP, TCP, Ping, DNS), measures sub-millisecond latencies, maintains 30-day uptime history in SQLite, dispatches alerts via SMTP and webhooks, and serves lightweight server-side rendered status pages.
 
-KISS by design: no Docker required, no login or mutation API, no runtime configuration. One JSON config file, one fat JAR, one systemd service. TLS termination and rate limiting are left to a reverse proxy. Even with a missing or invalid configuration, Argos starts in bootstrap mode (serving an interactive client-side setup helper at `/setup` and HTTP 503 on `/`), preventing crash loops while alerting external monitors.
+KISS by design: no Docker required, no login or mutation API, no runtime configuration. One JSON config file, one fat JAR, one systemd service. TLS termination and rate limiting are left to a reverse proxy. Even with a missing or invalid configuration, Argos starts in bootstrap mode (serving a config editor with live validation at `/setup` and HTTP 503 on `/`), preventing crash loops while alerting external monitors.
 
 ## Quick start
 
 Requirements: JDK 25 to build (Amazon Corretto is the pinned toolchain; Gradle downloads it if missing) and a Java 25 runtime on Linux for `argos.jar`.
 
 ```bash
-./gradlew run                        # development: reads ./config.json (example below, or build one at /setup)
+cp src/main/resources/static/example.json config.json   # or start without config and use the editor at /setup
+./gradlew run                        # development: reads ./config.json
 ./gradlew build                      # production: build/libs/argos.jar
 java -jar build/libs/argos.jar configPath=/path/to/config.json
 ```
@@ -38,15 +39,17 @@ Modes and exit codes:
 
 | Mode / Code       | Meaning                                                                                                                                                                        |
 |-------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `0`               | Normal operation (monitoring active, `/` returns `200 ok`).                                                                                                                    |
+| `0`               | Normal operation (monitoring active, `/` returns `200`).                                                                                                                       |
 | Bootstrap (`503`) | Missing/invalid config or inaccessible `dataDir`. Argos stays alive and serves `/setup` while `/` returns `503 Service Unavailable` with problem category. Details in journal. |
-| `143`             | JVM exit code after SIGTERM (`systemctl stop`). Clean stop: checks cancelled, up to 30 s to drain pending alert deliveries, final heartbeat written, WAL checkpointed.         |
+| `143`             | JVM exit code after SIGTERM (`systemctl stop`). Clean stop: checks cancelled, up to 30 s for alert deliveries in flight, final heartbeat written, WAL checkpointed.            |
 
 ## Configuration
 
 One JSON file, `config.json` in the working directory by default (`configPath=<path>` overrides). Read once at startup; restart after changes. Strict validation: unknown fields, malformed values, or invalid references reject the config with an issue list in the journal and switch Argos to bootstrap mode. Passwords and webhook tokens are never logged.
 
 ### Example `config.json`
+
+The same document is served as `/setup/example.json` and is what the editor at `/setup` starts with (a test keeps both identical).
 
 ```json
 {
@@ -142,18 +145,18 @@ One JSON file, `config.json` in the working directory by default (`configPath=<p
 
 #### Global settings
 
-| Field                          | Type                   | Default     | Description                                                     |
-|--------------------------------|------------------------|-------------|-----------------------------------------------------------------|
-| `monitors`                     | List\<Monitor\>        | `[]`        | List of monitors to execute.                                    |
-| `smtpChannels`                 | List\<SmtpChannel\>    | `[]`        | Email notification targets.                                     |
-| `webhookChannels`              | List\<WebhookChannel\> | `[]`        | HTTP webhook notification targets.                              |
-| `statusPages`                  | List\<StatusPage\>     | `[]`        | Status page definitions.                                        |
-| `retentionDays`                | Int                    | `365`       | Days to keep check history in SQLite. Old records purged daily. |
-| `flappingThreshold`            | Int                    | `3`         | Consecutive failures required before firing a DOWN alert.       |
-| `heartbeatGapMinutesThreshold` | Int                    | `2`         | Minimum gap between heartbeats reported as downtime or pause.   |
-| `dataDir`                      | String                 | `"./data"`  | Directory for SQLite database (`argos.db`). Created if missing. |
-| `webHost`                      | String                 | `"0.0.0.0"` | Bind interface for Ktor web server.                             |
-| `webPort`                      | Int                    | `8080`      | Port for Ktor web server.                                       |
+| Field                          | Type                   | Default     | Description                                                                                  |
+|--------------------------------|------------------------|-------------|----------------------------------------------------------------------------------------------|
+| `monitors`                     | List\<Monitor\>        | `[]`        | List of monitors to execute.                                                                 |
+| `smtpChannels`                 | List\<SmtpChannel\>    | `[]`        | Email notification targets.                                                                  |
+| `webhookChannels`              | List\<WebhookChannel\> | `[]`        | HTTP webhook notification targets.                                                           |
+| `statusPages`                  | List\<StatusPage\>     | `[]`        | Status page definitions.                                                                     |
+| `retentionDays`                | Int                    | `365`       | Days to keep check history in SQLite. Old records are purged at startup and then every 24 h. |
+| `flappingThreshold`            | Int                    | `3`         | Consecutive failures required before firing a DOWN alert.                                    |
+| `heartbeatGapMinutesThreshold` | Int                    | `2`         | Minimum gap between heartbeats reported as downtime or pause.                                |
+| `dataDir`                      | String                 | `"./data"`  | Directory for SQLite database (`argos.db`). Created if missing.                              |
+| `webHost`                      | String                 | `"0.0.0.0"` | Bind interface for Ktor web server.                                                          |
+| `webPort`                      | Int                    | `8080`      | Port for Ktor web server.                                                                    |
 
 #### `monitors[]`
 
@@ -194,15 +197,31 @@ One JSON file, `config.json` in the working directory by default (`configPath=<p
 ### `GET /`
 
 Health check endpoint:
-- **`200 ok`**: Valid configuration loaded, monitoring active.
+- **`200`**: Valid configuration loaded, monitoring active.
 - **`503 Service Unavailable`**: Bootstrap mode. Returned when config is missing, invalid, or `dataDir` cannot be opened. Response body names problem category; details in journal.
 
 ### `GET /setup`
 
-Interactive browser-based configuration editor:
-- Entirely client-side: never transmits files to the server.
-- Live validation mirroring server rules (IDs, ranges, URL schemes, email formats, regexes).
-- Download or copy generated `config.json`.
+Browser-based editor for `config.json`:
+- A plain text field, pre-filled with the example config; a file can be loaded instead. Fields are described in the
+  [field reference](#field-reference).
+- Every change is checked against `POST /setup/validate` below (300 ms after the last keystroke), so the page shows
+  exactly the issues `loadConfig` would report at startup — there is no second copy of the rules in JavaScript.
+- Download (as `config.json`) and copy stay disabled until the server reports no issues for the current text.
+
+### `POST /setup/validate`
+
+Stateless validation used by the setup page (not part of the health check, and not a mutation — nothing is
+read from or written to disk):
+- Body: a `config.json` document, `Content-Type: application/json`, max 1 MiB (larger bodies get `413`, also when
+  they are sent without `Content-Length`).
+- Response: `{"issues": ["..."]}`, using the exact same messages `loadConfig` would reject the file with at
+  startup. An empty list means the document is ready to save as `config.json`.
+- No authentication and available in bootstrap mode too — this is a pure function over the submitted text, and
+  `/setup` matters most exactly when no valid configuration is loaded yet.
+- The draft, including SMTP passwords and webhook tokens, travels over the same connection the page itself was
+  loaded from and is never logged or stored. Use `/setup` only via TLS or an SSH tunnel — which the page needed
+  anyway, since whoever can tamper with that connection could also swap the page's script.
 
 ### `GET /status/{id}`
 
@@ -219,7 +238,7 @@ Checks of one monitor never overlap, and checks missed during a pause are not ca
 `System.nanoTime()` with sub-millisecond precision. ICMP checks call `/usr/bin/ping` (iputils) unprivileged; if missing,
 ping checks fail.
 
-**Alert delivery & Resilience.** Check results and triggered alerts are committed in a single atomic SQLite transaction (`pending_alert`). Flapping protection triggers DOWN after `flappingThreshold` consecutive failures; recovery notices include outage duration. Notifications dispatch across channels in parallel with four retry attempts (10/30/60 s pauses). Incomplete deliveries remain in SQLite and retry every 5 minutes and on restart; alerts older than 24 h are pruned.
+**Alert delivery.** Flapping protection triggers DOWN after `flappingThreshold` consecutive failures; recovery notices include outage duration. Alerts go to their channels in parallel, and every channel gets four attempts (pauses of 10/30/60 s). A channel that still fails is logged as an error (`… failed after 4 attempt(s), giving up`); alerts are not persisted, so they are not re-sent later or after a restart. The DOWN/UP state itself is rebuilt from the stored history at startup, so a monitor that is still down does not alert again.
 
 **Self-monitoring & Heartbeat.** A heartbeat is written to SQLite every 30 s, at startup, and during clean shutdown.
 Downtime exceeding `heartbeatGapMinutesThreshold` is reported as an unexpected offline period on the next start. Runtime
@@ -241,7 +260,13 @@ Timestamps are formatted in UTC. Passwords and webhook tokens are never logged.
 sudo mkdir -p /opt/argos && cd /opt/argos && curl -fsSL https://raw.githubusercontent.com/nexus421/Argos/master/scripts/install.sh | sudo bash
 ```
 
-Running the command in the same directory updates Argos while preserving `config.json` and `data/`.
+It installs into the current directory, writes `/etc/systemd/system/argos.service` (service user: whoever ran `sudo`; `… | sudo bash -s -- --user NAME` overrides) and starts the service. `config.json` and `data/` are never modified.
+
+- **First configuration**: without `config.json` Argos runs in bootstrap mode. Open `http://<host>:8080/setup`, fix every reported problem, download `config.json` and copy it into the install directory, then `sudo chown <user> config.json && sudo chmod 600 config.json && sudo systemctl restart argos`. `curl -i http://127.0.0.1:8080/` answers `200` once the configuration is accepted; on `503`, `sudo journalctl -u argos` lists the reasons.
+- **Update**: run the same command again in the install directory. The previous jar is kept as `argos.jar.old`.
+- **Rollback**: `sudo systemctl stop argos && sudo cp -p argos.jar.old argos.jar && sudo systemctl start argos` (in the install directory).
+- **Own unit settings**: the installer rewrites the unit on every run; put overrides into a drop-in via `sudo systemctl edit argos`.
+- **Uninstall**: `sudo systemctl disable --now argos && sudo rm /etc/systemd/system/argos.service && sudo systemctl daemon-reload`, then delete the install directory (it holds the configuration and the history).
 
 ### Manual systemd service
 
@@ -272,11 +297,13 @@ sudo systemctl daemon-reload && sudo systemctl enable --now argos.service
 ```
 
 - **Unprivileged execution**: `/usr/bin/ping` uses the `cap_net_raw` file capability; root is not required. Do not set `NoNewPrivileges=true` as it disables this capability.
-- **Reverse proxy**: Terminate TLS at a reverse proxy (e.g. Caddy, Zoraxy, nginx). Apply rate limiting to `/status/*` if
-  you want to slow down password guessing.
+- **Reverse proxy**: Terminate TLS at a reverse proxy (e.g. Caddy, Zoraxy, nginx). Only `/status/*` needs to be public;
+  keep `/setup` internal where possible — it is unauthenticated by design (see `POST /setup/validate` above). Apply
+  rate limiting to `/status/*` if you want to slow down password guessing.
 - **Backups**: Backup `<dataDir>/argos.db` while running using `sqlite3 argos.db ".backup argos-backup.db"`.
 
 ## Not in scope (deliberately)
 
-No login/session authentication or mutation API, no runtime configuration hot-reload, no Docker target, no TLS in the
-web server, and no catch-up of missed checks or jitter.
+No login/session authentication and no mutation API (`POST /setup/validate` only checks the submitted text and stores
+nothing), no persistent alert queue, no runtime configuration hot-reload, no Docker target, no TLS in the web server,
+and no catch-up of missed checks or jitter.

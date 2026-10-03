@@ -23,6 +23,7 @@ dependencies {
     implementation("io.ktor:ktor-server-core:3.5.2")
     implementation("io.ktor:ktor-server-cio:3.5.2")
     implementation("io.ktor:ktor-server-auth:3.5.2")
+    implementation("io.ktor:ktor-server-body-limit:3.5.2")
     implementation("io.ktor:ktor-server-html-builder:3.5.2")
     implementation("io.ktor:ktor-client-core:3.5.2")
     implementation("io.ktor:ktor-client-cio:3.5.2")
@@ -44,9 +45,6 @@ dependencies {
     testImplementation("io.kotest:kotest-assertions-core:5.9.1")
     testImplementation("io.ktor:ktor-server-test-host:3.5.2")
     testImplementation("io.ktor:ktor-client-mock:3.5.2")
-    // Runs the setup page's config-model.js inside Kotest so browser and server validation are checked against each other
-    testImplementation("org.graalvm.polyglot:polyglot:25.3.4.1")
-    testImplementation("org.graalvm.polyglot:js:25.3.4.1")
 }
 
 kotlin {
