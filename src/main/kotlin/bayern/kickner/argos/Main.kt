@@ -17,6 +17,7 @@ import bayern.kickner.argos.selfmonitor.writeHeartbeat
 import bayern.kickner.argos.web.StatusService
 import bayern.kickner.argos.web.configureWeb
 import bayern.kickner.klogger.KLogger
+import bayern.kickner.klogger.slf4j.slf4jBridge
 import bayern.kickner.klogger.staticLog
 import io.ktor.server.engine.*
 import kotlinx.coroutines.*
@@ -48,14 +49,14 @@ fun main(args: Array<String>) {
     // Disable JVM DNS caching to ensure DNS changes are picked up immediately
     java.security.Security.setProperty("networkaddress.cache.ttl", "0")
     java.security.Security.setProperty("networkaddress.cache.negative.ttl", "0")
-    // Ktor/Hikari/Exposed log through SLF4J; keep only warnings so the journal stays readable
-    System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "warn")
     // Ktor would register its own JVM shutdown hook; Argos stops the server itself so the order below holds
     System.setProperty("io.ktor.server.engine.ShutdownHook", "false")
     // Klogger drops every message until a destination is configured; stdout ends up in the journal under systemd
     KLogger.configure {
         logToConsole()
         minLevel = KLogger.Level.INFO
+        // Klogger is the SLF4J provider for Ktor/Hikari/Exposed; keep only their warnings so the journal stays readable
+        slf4jBridge { minLevel = KLogger.Level.WARN }
     }
 
     val configPath = ArgsInterpreter(args).getValue("configPath") ?: "./config.json"

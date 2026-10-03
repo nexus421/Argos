@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("bayern.kickner:Klogger:0.1.0")
+    implementation("bayern.kickner:Klogger:0.3.0")
     implementation("bayern.kickner:KotNexLib:4.4.1")
 
     implementation("io.ktor:ktor-server-core:3.5.2")
@@ -38,8 +38,6 @@ dependencies {
 
     implementation("com.sun.mail:jakarta.mail:2.0.2")
 
-    // SLF4J provider so Ktor/Hikari/Exposed warnings reach the journal (level set in Main.kt)
-    runtimeOnly("org.slf4j:slf4j-simple:2.0.18")
 
     testImplementation("io.kotest:kotest-runner-junit5:5.9.1")
     testImplementation("io.kotest:kotest-assertions-core:5.9.1")

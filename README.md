@@ -247,7 +247,7 @@ scheduler pauses (VM suspend, forward clock jumps) trigger pause alerts. System 
 
 **Storage & Concurrency.** SQLite operates in WAL mode with 5 s busy timeout and `synchronous=NORMAL`. Writes are serialized via `Dispatchers.IO.limitedParallelism(1)`, while reads use a separate bounded dispatcher. Database schema version is validated at startup and automatically migrated. The JVM is pinned to UTC.
 
-**Logging.** Application logs to stdout via Klogger; SLF4J warnings (Ktor, HikariCP, Exposed) forward to stdout/journal.
+**Logging.** Application logs to stdout via Klogger; Klogger is also the SLF4J provider, so warnings of Ktor, HikariCP and Exposed land there too.
 Timestamps are formatted in UTC. Passwords and webhook tokens are never logged.
 
 ## Deployment

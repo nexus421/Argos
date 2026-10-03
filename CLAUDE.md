@@ -89,6 +89,8 @@ Gradle-Wrapper verwenden (`./gradlew`), keine System-Gradle-Installation.
   Checks darf einen Request beenden (`checks/HttpCheck.kt`). Derselbe Client (`clientWithRedirects`) bedient auch
   die Webhooks: Ktors eigene Timeout-Exceptions tragen die volle URL (Token) in der Message, die im Log landen würde.
   Keinen dritten `HttpClient` anlegen. Validierungsmeldungen enthalten ebenfalls keine URLs.
+- Logging nur über Klogger: Klogger (ab 0.3.0) ist auch der SLF4J-Provider für Ktor/Hikari/Exposed (`slf4jBridge` in
+  Main.kt, Bibliotheken ab WARN). Keinen zweiten Provider (slf4j-simple, logback) hinzufügen.
 - `runCatching` in Coroutinen immer mit `.rethrowCancellation()` (`Coroutines.kt`), sonst wird ein
   Shutdown als fehlgeschlagener Check/Versand geloggt.
 - Öffentliche Status-Pages (ohne `basicAuth`) zeigen keine Fehlertexte — die nennen interne Hosts/Ports.
