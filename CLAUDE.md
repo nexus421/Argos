@@ -75,7 +75,8 @@ Gradle-Wrapper verwenden (`./gradlew`), keine System-Gradle-Installation.
 - Alerts werden nicht persistiert (bewusst, KISS): `runCheck` speichert das Ergebnis (`recordCheck`) und startet
   einen ausgelösten Alert im `notificationScope` (`NotificationDispatcher.sendMonitorNotification`), losgelöst vom
   Check. Der Dispatcher adressiert die Kanäle parallel, jeder bekommt 4 Versuche (10/30/60 s Pause), danach ein
-  ERROR-Log `… giving up`. Kein Nachsenden später oder nach Neustart; der DOWN/UP-Zustand kommt nach dem Start aus
+  ERROR-Log `… giving up`. Webhook-Versuche dürfen 60 s dauern (`WEBHOOK_TIMEOUT_MS`): KNot stellt synchron per SMTP
+  zu (bis ~50 s), ein kürzerer Timeout erzeugt doppelte Mails. Kein Nachsenden später oder nach Neustart; der DOWN/UP-Zustand kommt nach dem Start aus
   der History (`restoreState`), ein weiter ausgefallener Monitor alarmiert also nicht erneut.
 - Schema-Änderungen: `SCHEMA_VERSION` erhöhen und Schritt in `migrations` (db/Database.kt) eintragen; neue
   Tabellen nur in `SchemaUtils.create` aufnehmen. Jede Erhöhung sperrt den Rollback auf `argos.jar.old` (ältere

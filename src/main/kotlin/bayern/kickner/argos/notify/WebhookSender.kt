@@ -10,8 +10,12 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Upper bound for one webhook delivery including a stalled response body (CIO only bounds connect + headers). */
-const val WEBHOOK_TIMEOUT_MS = 15_000L
+/**
+ * Upper bound for one webhook delivery including a stalled response body (CIO only bounds connect + headers).
+ * Generous on purpose: webhook-to-mail bridges such as KNot send the mail inside the request and may take ~50 s
+ * with a slow SMTP server. A shorter timeout would retry a delivery that still succeeds and send duplicates.
+ */
+const val WEBHOOK_TIMEOUT_MS = 60_000L
 
 /**
  * Dispatches an HTTP webhook notification with payload populated from [placeholders].

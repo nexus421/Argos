@@ -181,7 +181,7 @@ The same document is served as `/setup/example.json` and is what the editor at `
 #### Notification channels
 
 - **`smtpChannels[]`**: `id`, `host`, `port` (e.g. 587/465), `username`, `password`, `from`, `to` (List), `tls` (`"starttls"`, `"ssl"`, `"none"`), `systemEvents` (boolean, default `true`).
-- **`webhookChannels[]`**: `id`, `url`, `method` (`POST`), `headers` (`{}`), `bodyTemplate`, `systemEvents` (boolean, default `true`). Placeholders: `{{status}}` (`DOWN`/`UP`/`SYSTEM`), `{{subject}}`, `{{body}}`, `{{monitorId}}`, `{{monitorName}}`. JSON payloads are automatically escaped when `Content-Type: application/json` is set.
+- **`webhookChannels[]`**: `id`, `url`, `method` (`POST`), `headers` (`{}`), `bodyTemplate`, `systemEvents` (boolean, default `true`). Placeholders: `{{status}}` (`DOWN`/`UP`/`SYSTEM`), `{{subject}}`, `{{body}}`, `{{monitorId}}`, `{{monitorName}}`. JSON payloads are automatically escaped when `Content-Type: application/json` is set. Any 2xx answer counts as delivered; each attempt may take up to 60 s, so webhook-to-mail bridges that send synchronously (e.g. KNot) are not retried while they are still delivering.
 
 #### `statusPages[]`
 
