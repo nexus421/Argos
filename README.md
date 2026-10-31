@@ -1,10 +1,15 @@
 # Argos
 
+![Maintenance](https://img.shields.io/badge/maintenance-passive-yellow)
 [![Tests](https://github.com/nexus421/Argos/actions/workflows/test.yml/badge.svg)](https://github.com/nexus421/Argos/actions/workflows/test.yml)
 ![Kotlin](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnexus421%2FArgos%2Fmaster%2Fbuild.gradle.kts&search=kotlin%5C%28%22jvm%22%5C%29%20version%20%22%28%5B%5E%22%5D%2B%29%22&replace=%241&label=Kotlin&logo=kotlin&logoColor=white&color=7F52FF)
 ![Ktor](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnexus421%2FArgos%2Fmaster%2Fbuild.gradle.kts&search=id%5C%28%22io%5C.ktor%5C.plugin%22%5C%29%20version%20%22%28%5B%5E%22%5D%2B%29%22&replace=%241&label=Ktor&logo=ktor&logoColor=white&color=087CFA)
 ![JDK](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnexus421%2FArgos%2Fmaster%2Fbuild.gradle.kts&search=JavaLanguageVersion%5C.of%5C%28%28%5Cd%2B%29%5C%29&replace=%241%20%28Corretto%29&label=JDK&logo=openjdk&logoColor=white&color=ED8B00)
 [![Release](https://img.shields.io/github/v/release/nexus421/Argos)](https://github.com/nexus421/Argos/releases)
+
+> [!NOTE]
+> **Maintenance mode:** This project is no longer under active development.
+> Bug reports and pull requests are still welcome and will be reviewed.
 
 **Argos**: a lightweight, self-hosted JVM infrastructure and service monitoring system distributed as a single executable Fat JAR. Argos runs scheduled multi-protocol health checks (HTTP, TCP, Ping, DNS), measures sub-millisecond latencies, maintains 30-day uptime history in SQLite, dispatches alerts via SMTP and webhooks, and serves lightweight server-side rendered status pages.
 
