@@ -9,8 +9,11 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -37,6 +40,9 @@ data class Alert(val status: String, val monitor: String, val subject: String, v
  * Sends every [Alert] to all webhooks, each on its own with up to four attempts. A webhook that still fails is logged
  * and given up, alerts are not stored or sent again later.
  *
+ * One webhook gets its alerts strictly in order: the next one waits until the previous one is delivered or given up.
+ * Otherwise a DOWN that is being retried could arrive after the UP that followed it.
+ *
  * @param scope Scope of the deliveries, separate from the checks so a shutdown can wait for them.
  */
 class Notifier(
@@ -48,15 +54,21 @@ class Notifier(
 ) {
     private val failing = ConcurrentHashMap.newKeySet<Int>()
 
+    /** One per webhook. A [Mutex] is fair, whoever waits first is served first. */
+    private val queues = webhooks.map { Mutex() }
+
     /** True while the last delivery to at least one webhook failed for good. */
     val isFailing: Boolean get() = failing.isNotEmpty()
 
     /** Starts the delivery of [alert] and returns at once. */
     fun send(alert: Alert) {
         webhooks.forEachIndexed { index, webhook ->
-            scope.launch {
-                val delivered = deliver("Webhook ${index + 1} (${Url(webhook.url).host})", webhook, alert)
-                if (delivered) failing -= index else failing += index
+            // UNDISPATCHED: the place in the queue is taken right here, in the order of the calls
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                queues[index].withLock {
+                    val delivered = deliver("Webhook ${index + 1} (${Url(webhook.url).host})", webhook, alert)
+                    if (delivered) failing -= index else failing += index
+                }
             }
         }
     }

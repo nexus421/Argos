@@ -27,8 +27,15 @@ What was decided and why, in short.
 - **No redirects:** an app behind a login would otherwise be reported by the state of the login page.
 - **`contains` instead of a regex:** covers what a health check needs, without escaping inside JSON.
 - **Alerts are not stored:** four attempts in about 100 seconds, then an error in the log and a failing `/healthz`.
+- **One alert after the other per webhook:** a DOWN that is being retried would otherwise arrive after the UP that
+  followed it. A dead webhook delays only its own alerts.
 - **60 seconds per webhook attempt:** KNot sends the mail inside the request. A shorter limit would send it twice.
 - **The port is bound before "Argos started" is sent:** otherwise a taken port would send that message every 5 seconds.
+
+- **Dark only, no JavaScript:** one look to maintain. Animations and tooltips are CSS, the Content Security Policy forbids
+  scripts. There are no entry animations, the page reloads every 30 seconds and would repeat them.
+- **The eyes:** Argos Panoptes had a hundred, and never all of them slept. One turns red per service that is down. Every
+  eye has its own timing and a random start. The favicon is a single eye, seven are unreadable at 16 pixels.
 
 ## The systemd unit
 

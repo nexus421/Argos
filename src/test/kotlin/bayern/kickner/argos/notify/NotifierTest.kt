@@ -82,6 +82,16 @@ class NotifierTest : FunSpec({
         logged.joinToString() shouldNotContain "secret-token"
     }
 
+    test("an UP never overtakes the DOWN that is still being retried") {
+        val endpoint = Endpoint { _, attempt -> if (attempt < 3) HttpStatusCode.BadGateway else HttpStatusCode.OK }
+        val notifier = endpoint.notifier(WebhookConfig("http://knot/hook", body = """{"s": "{{status}}"}"""), retries = listOf(50, 50, 50))
+        notifier.send(alert)
+        notifier.send(alert.copy(status = "UP"))
+        endpoint.await()
+
+        endpoint.requests.map { it.body.toByteArray().decodeToString() } shouldBe listOf("DOWN", "DOWN", "DOWN", "UP").map { """{"s": "$it"}""" }
+    }
+
     test("the next successful delivery clears the failure") {
         val endpoint = Endpoint { _, attempt -> if (attempt == 1) HttpStatusCode.NotFound else HttpStatusCode.OK }
         val notifier = endpoint.notifier(WebhookConfig("http://knot/hook"), retries = emptyList())

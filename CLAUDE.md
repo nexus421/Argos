@@ -50,10 +50,12 @@ Gradle-Wrapper verwenden (`./gradlew`), keine System-Gradle-Installation.
   werden ignoriert (Rollback).
 - **HTTP-Client:** genau einer (`sharedHttpClient`), ohne Redirects und ohne Ktor-eigene Timeouts: deren Exceptions
   tragen die volle URL (Token) in der Message. Zeitlimits setzt der Aufrufer per `withTimeout`.
-- **Webhooks:** 60 s pro Versuch, weil KNot synchron per SMTP zustellt. Kürzer erzeugt doppelte Mails.
+- **Webhooks:** pro Webhook strikt der Reihe nach (`Mutex` in `Notifier`), sonst überholt ein UP das wiederholte DOWN.
+  60 s pro Versuch, weil KNot synchron per SMTP zustellt. Kürzer erzeugt doppelte Mails.
 - **Blockierende Aufrufe** (Socket, DNS, ping-Prozess) nur über `checks/BlockingTimeout.kt`, nie auf dem nackten
   `Dispatchers.IO`.
-- **Statusseite:** öffentlich, deshalb nie Fehlertexte oder Adressen zeigen. Kein JavaScript (CSP verbietet es).
+- **Statusseite:** öffentlich, deshalb nie Fehlertexte oder Adressen zeigen. Kein JavaScript (CSP verbietet es),
+  nur dunkel, Animationen und Tooltips rein per CSS. Keine Einblend-Effekte (Reload alle 30 s).
 - **Reihenfolge in `Main.kt`:** erst Port binden, dann „Argos started“ senden. Stop: Server, Checks, Zustellungen bis
   30 s, Speichern. Exit-Codes 1/64/78 gehören zu `RestartPreventExitStatus` in `deploy/argos.service`.
 - **Ping** braucht kein root, aber `CAP_NET_RAW`. `CapabilityBoundingSet` in der Unit nie leeren.

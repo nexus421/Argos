@@ -55,7 +55,9 @@ class WebModuleTest : FunSpec({
             html shouldContain "1 of 2 services down"
             html shouldContain "100 % up in 30 days, 0.04 ms, checked "
             html shouldContain "50.00 % up in 30 days, 5000 ms, checked "
-            Regex("<svg class=\"history\"").findAll(html).count() shouldBe 2
+            Regex("class=\"history\"").findAll(html).count() shouldBe 2
+            html shouldContain "1 of 2 checks ok, 50.00 % up, avg 20 ms"
+            html shouldContain "url(#iris-red)"
             // Neither hidden monitors nor error texts, the page is public
             html shouldNotContain "Router"
             html shouldNotContain "db.internal"

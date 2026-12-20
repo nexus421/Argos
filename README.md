@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src/main/resources/static/favicon.svg" width="96" alt="Argos logo">
+  <img src="docs/images/logo.svg" width="128" alt="Argos logo: seven eyes that look around and blink">
 </p>
 
 <h1 align="center">Argos</h1>
@@ -29,7 +29,8 @@
 - Alerts by webhook with retries: [KNot](https://github.com/nexus421/KNot) turns them into mail without any setup,
   others like ntfy or Slack take a template
 - Reports on its next start that Argos itself was offline, and for how long
-- Public status page with 30 days of history and uptime in percent, light and dark, no JavaScript
+- Public status page with 30 days of history and uptime in percent, dark, animated with CSS only,
+  no JavaScript
 - `/healthz` for whoever monitors the monitor, also fails when alerts cannot be delivered
 - Strict config: a typo stops the start instead of silently losing alerts
 - Runs as a systemd service with a dynamic user, without root

@@ -77,7 +77,8 @@ Uses `/usr/bin/ping` (package `iputils-ping`), no root needed. Without that prog
 | `body` | String | KNot's format | Template, see below |
 
 An answer with a 2xx status counts as delivered. Otherwise Argos tries again after 10, 30 and 60 seconds, then logs an
-error and gives up. Lost alerts are not sent later. Each attempt may take 60 seconds, because KNot answers only after
+error and gives up. Lost alerts are not sent later. A webhook gets its alerts in
+order, so later ones wait until an earlier one is delivered or given up. Each attempt may take 60 seconds, because KNot answers only after
 the mail is sent.
 
 ### KNot

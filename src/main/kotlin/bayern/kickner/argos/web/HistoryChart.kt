@@ -1,45 +1,57 @@
 package bayern.kickner.argos.web
 
 import bayern.kickner.argos.state.Day
+import kotlinx.html.*
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
-private const val BAR_STEP = 10
-private const val BAR_WIDTH = 8
-private const val CHART_HEIGHT = 40
-private const val MIN_BAR_HEIGHT = 2
-private const val MAX_BAR_HEIGHT = CHART_HEIGHT - MIN_BAR_HEIGHT
+/** Percent of the chart height, so that a very fast day or one without checks is still visible. */
+private const val MIN_BAR_HEIGHT = 6
 
 private val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 
+/** One bar: its CSS class and its height in percent. */
+internal data class Bar(val css: String, val height: Int)
+
 /**
- * Inline SVG with one bar per day: the height is the average latency relative to the slowest day, red means at least
- * one check failed, a grey stub is a day without checks. A day on which everything failed has no latency and is drawn
- * at full height.
- *
- * Only numbers and dates end up in the markup, so nothing needs escaping.
+ * One bar per day: the height is the average latency relative to the slowest day, red means at least one check failed,
+ * a grey stub is a day without checks. A day on which everything failed has no latency and is drawn at full height.
  */
-fun renderHistorySvg(history: List<Day>): String {
+internal fun barsOf(history: List<Day>): List<Bar> {
     val slowest = history.mapNotNull { it.averageOkMillis }.maxOrNull() ?: 0.0
     // Guards the NaN of 0.0 / 0.0, on which roundToInt would throw
-    fun scaled(average: Double) = if (slowest > 0.0) (average / slowest * MAX_BAR_HEIGHT).roundToInt().coerceAtLeast(MIN_BAR_HEIGHT) else MIN_BAR_HEIGHT
-    val bars = history.mapIndexed { index, day ->
+    fun scaled(average: Double) = if (slowest > 0.0) (average / slowest * 100).roundToInt().coerceAtLeast(MIN_BAR_HEIGHT) else MIN_BAR_HEIGHT
+    return history.map { day ->
         val average = day.averageOkMillis
-        val (css, height) = when {
-            day.checks == 0 -> "nodata" to MIN_BAR_HEIGHT
-            average == null -> "failed" to MAX_BAR_HEIGHT
-            else -> (if (day.failed > 0) "failed" else "ok") to scaled(average)
+        when {
+            day.checks == 0 -> Bar("nodata", MIN_BAR_HEIGHT)
+            average == null -> Bar("failed", 100)
+            else -> Bar(if (day.failed > 0) "failed" else "ok", scaled(average))
         }
-        val x = index * BAR_STEP + (BAR_STEP - BAR_WIDTH) / 2
-        """<rect class="bar-$css" x="$x" y="${CHART_HEIGHT - height}" width="$BAR_WIDTH" height="$height"><title>${day.tooltip()}</title></rect>"""
     }
-    return """<svg class="history" viewBox="0 0 ${history.size * BAR_STEP} $CHART_HEIGHT" preserveAspectRatio="none" role="img" aria-label="${history.size}-day history">${bars.joinToString("")}</svg>"""
 }
 
-private fun Day.tooltip(): String {
+/** `20.12.2026: 1433 of 1440 checks ok, 99.51 % up, avg 18 ms` */
+internal fun Day.tooltip(): String {
     val day = dayFormat.format(LocalDate.parse(date))
     val uptime = formatUptime(listOf(this)) ?: return "$day: no data"
-    val latency = averageOkMillis?.let { formatLatency(it) } ?: "–"
-    return "$day: $uptime up, $failed of $checks checks failed, avg $latency"
+    val latency = averageOkMillis?.let { ", avg ${formatLatency(it)}" }.orEmpty()
+    return "$day: ${checks - failed} of $checks checks ok, $uptime up$latency"
+}
+
+/**
+ * Draws [barsOf] as plain elements. The tooltip is pure CSS and shows on hover and on tap: `tabindex` -1 makes a bar
+ * react to a tap without adding 30 stops per monitor for keyboard users.
+ */
+internal fun FlowContent.historyChart(history: List<Day>) {
+    div(classes = "history") {
+        history.zip(barsOf(history)).forEach { (day, bar) ->
+            div(classes = "day") {
+                attributes["tabindex"] = "-1"
+                div(classes = "bar ${bar.css}") { style = "height:${bar.height}%" }
+                span(classes = "tip") { +day.tooltip() }
+            }
+        }
+    }
 }
