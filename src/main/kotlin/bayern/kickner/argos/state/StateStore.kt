@@ -83,7 +83,8 @@ class StateStore private constructor(private val file: Path, initial: State) {
             val file = directory.resolve("state.json")
             if (Files.exists(file).not()) return StateStore(file, State())
 
-            val text = Files.readString(file)
+            // Not readString: it throws on invalid bytes, which are just another kind of damage
+            val text = Files.readAllBytes(file).decodeToString()
             val stored = runCatching { json.decodeFromString<State>(text) }.getOrElse {
                 if (it !is SerializationException) throw it
                 val broken = directory.resolve("state.json.broken")

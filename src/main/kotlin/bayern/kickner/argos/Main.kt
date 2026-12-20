@@ -22,7 +22,7 @@ import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "Main"
 
-/** The server could not start, for example because the port is taken. A later try may work. */
+/** Port taken or disk full: a later try may work. */
 private const val EXIT_START_FAILED = 1
 
 /** `EX_USAGE` from sysexits.h: an unknown command line argument. */
@@ -33,6 +33,9 @@ private const val EXIT_CONFIG_ERROR = 78
 
 /** Being away at least this long is reported on the next start, and `/healthz` fails when nothing was saved for it. */
 val OFFLINE_THRESHOLD: Duration = Duration.ofMinutes(2)
+
+/** How long a shutdown waits for running checks to end. They are cancelled, so this is only a safety net. */
+private val CHECKS_STOP = 5.seconds
 
 /** How long a shutdown waits for alerts that are still being delivered. */
 private val DELIVERY_DRAIN = 30.seconds
@@ -103,7 +106,7 @@ private fun serve(config: AppConfig) {
     val startedAt = Instant.now()
     val lastSeen = store.savedAt
     runCatching { runBlocking { store.save(startedAt) } }
-        .onFailure { fail(EXIT_CONFIG_ERROR, "The data directory '${config.dataDir}' is not writable: $it") }
+        .onFailure { fail(EXIT_START_FAILED, "The state cannot be saved in '${config.dataDir}': $it") }
 
     staticLog(KLogger.Level.INFO, TAG) { "Argos $version on http://${config.host}:${config.port}, ${config.monitors.size} monitor(s)" }
     notifier.send(startAlert(lastSeen, startedAt))
@@ -134,8 +137,9 @@ internal fun startAlert(lastSeen: Instant?, startedAt: Instant): Alert {
 private fun stopOnShutdown(server: EmbeddedServer<*, *>, checks: CoroutineScope, deliveries: CoroutineScope, store: StateStore) {
     Runtime.getRuntime().addShutdownHook(Thread {
         runCatching { server.stop(500, 2_000) }.onFailure { staticLog(KLogger.Level.WARN, TAG) { "The web server did not stop cleanly: $it" } }
-        checks.cancel()
         runBlocking {
+            // Waits for the checks, so an alert that is just being sent is among the deliveries below
+            withTimeoutOrNull(CHECKS_STOP) { checks.coroutineContext.job.cancelAndJoin() }
             val drained = withTimeoutOrNull(DELIVERY_DRAIN) { deliveries.coroutineContext.job.children.toList().joinAll() }
             if (drained == null) staticLog(KLogger.Level.WARN, TAG) { "Stopped although alerts were still being delivered" }
             runCatching { store.save() }.onFailure { staticLog(KLogger.Level.ERROR, TAG) { "Could not save the state: $it" } }

@@ -19,7 +19,8 @@ ExecStart=/usr/bin/java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar /opt/argos/arg
 # The only privilege: ping needs it to send ICMP packets. Without ping monitors both lines can go.
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
-Restart=on-failure
+# Also after a SIGTERM that did not come from systemctl, for example from earlyoom
+Restart=always
 RestartSec=5
 # 64: unknown argument. 78: config or data directory rejected. A restart cannot fix either.
 # Fix it, then run `systemctl restart argos`.

@@ -57,11 +57,12 @@ class Scheduler(
         staticLog(if (change == StateChange.DOWN) KLogger.Level.WARN else KLogger.Level.INFO, TAG) {
             "${alert.subject}${result.message?.let { ": $it" }.orEmpty()}"
         }
-        // Saved at once, so a restart neither repeats nor swallows an alert. A full disk must not stop the alert itself
+        // Sent before the save: a shutdown or a full disk must not swallow the alert. Saved at once, so a restart does
+        // not repeat it
+        notifier.send(alert)
         runCatching { store.save() }
             .rethrowCancellation()
             .onFailure { staticLog(KLogger.Level.ERROR, TAG) { "Could not save the state: $it" } }
-        notifier.send(alert)
     }
 }
 

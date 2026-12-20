@@ -39,6 +39,14 @@ class StateStoreTest : FunSpec({
         File(dir, "state.json.broken").readText() shouldBe """{"savedAt": 1, "monit"""
     }
 
+    test("a file of binary garbage counts as damaged too") {
+        val dir = directory()
+        File(dir, "state.json").writeBytes(byteArrayOf(-1, -2, 0, 65))
+
+        StateStore.open(dir.path).savedAt.shouldBeNull()
+        File(dir, "state.json.broken").exists() shouldBe true
+    }
+
     test("fields of a newer version are ignored") {
         val dir = directory()
         File(dir, "state.json").writeText("""{"savedAt": 5, "monitors": {}, "future": true}""")

@@ -4,6 +4,7 @@ import io.kotest.assertions.nondeterministic.eventually
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.ints.shouldBeGreaterThanOrEqual
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -20,6 +21,19 @@ class CoroutinesTest : FunSpec({
 
         scope.repeatEvery(20.milliseconds, "test loop") {
             if (calls.incrementAndGet() == 1) throw IllegalStateException("first run fails")
+        }
+
+        eventually(2.seconds) { calls.get() shouldBeGreaterThanOrEqual 3 }
+        scope.cancel()
+    }
+
+    test("a CancellationException from inside the block does not end the loop") {
+        val scope = CoroutineScope(SupervisorJob())
+        val calls = AtomicInteger()
+
+        scope.repeatEvery(20.milliseconds, "test loop") {
+            calls.incrementAndGet()
+            runCatching { throw CancellationException("connection closed") }.rethrowCancellation().getOrThrow()
         }
 
         eventually(2.seconds) { calls.get() shouldBeGreaterThanOrEqual 3 }

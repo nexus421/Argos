@@ -39,9 +39,9 @@ delete the two lines.
 
 | Exit code | Meaning | Restarted |
 |---|---|---|
-| `1` | The server could not start, for example because the port is taken | yes, every 5 seconds |
+| `1` | Argos could not start, for example because the port is taken or the disk is full | yes, every 5 seconds |
 | `64` | Unknown argument | no |
-| `78` | Config or data directory rejected, the journal lists why | no |
+| `78` | Config rejected or data directory not accessible, the journal lists why | no |
 
 `systemctl stop` waits up to 30 seconds for alerts that are being delivered.
 

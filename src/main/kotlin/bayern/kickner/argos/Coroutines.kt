@@ -8,13 +8,11 @@ import kotlin.time.Duration
 private const val TAG = "Loop"
 
 /**
- * `runCatching` also catches coroutine cancellation, which must propagate so a shutdown does not get
- * reported as a failed check or a failed delivery. Timeouts stay regular failures.
+ * `runCatching` also catches the cancellation of the own coroutine, which must propagate: a shutdown is no failed check
+ * or delivery. Only a coroutine that is really cancelled counts. Libraries also throw `CancellationException`, for
+ * example for a broken connection, that stays a failure and must not end the loop of a monitor.
  */
-fun <T> Result<T>.rethrowCancellation(): Result<T> = onFailure {
-    val isCancellation = it is CancellationException && it !is TimeoutCancellationException
-    if (isCancellation) throw it
-}
+suspend fun <T> Result<T>.rethrowCancellation(): Result<T> = onFailure { currentCoroutineContext().ensureActive() }
 
 /**
  * Runs [block] now and then again after every pause of [interval]; the block's own duration adds to the period.
