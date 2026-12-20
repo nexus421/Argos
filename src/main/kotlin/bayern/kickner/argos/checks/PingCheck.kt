@@ -1,13 +1,12 @@
 package bayern.kickner.argos.checks
 
-import bayern.kickner.argos.config.PingCheckConfig
-import java.io.File
+import bayern.kickner.argos.config.PingCheck
 import java.util.concurrent.TimeUnit
 
 /** Extra time the ping process gets beyond `-W` before it is killed (covers process start and name resolution). */
 private const val PING_GRACE_MS = 1000L
 
-/** iputils ping as Debian installs it (`/bin` is a symlink to `/usr/bin` since Debian 12). */
+/** iputils ping as Debian installs it (package `iputils-ping`). Needs no root, only `CAP_NET_RAW` on some systems. */
 const val PING_BINARY = "/usr/bin/ping"
 
 private val rttPattern = Regex("""time[=<]([0-9]+(?:\.[0-9]+)?) ?ms""")
@@ -16,42 +15,20 @@ private val rttPattern = Regex("""time[=<]([0-9]+(?:\.[0-9]+)?) ?ms""")
 private val toolPrefixPattern = Regex("""^\S*ping: """)
 
 /**
- * [PING_BINARY] if it is installed, otherwise null. It works without process privileges thanks to its file
- * capability; flags and output are iputils-specific, so Argos ping monitors are Linux-only.
+ * Runs `ping -c 1 -W <timeout> -n -- <host>`. UP or DOWN comes from the exit code (0 reply, 1 no reply, 2 error),
+ * the round trip from the `time=` field. A process that outlives the timeout is killed.
  */
-val defaultPingBinary: String? by lazy { PING_BINARY.takeIf { File(it).canExecute() } }
-
-/**
- * Pings [config] with [binary].
- *
- * @param config Ping check target host.
- * @param timeoutSeconds Ping timeout in seconds, covering name resolution as well.
- * @param binary Path of the `ping` executable; null fails the check.
- * @return [CheckResult] indicating whether the host answered, with the ICMP round-trip time when available.
- */
-suspend fun executePingCheck(
-    config: PingCheckConfig,
-    timeoutSeconds: Long,
-    binary: String? = defaultPingBinary
-): CheckResult {
-    binary ?: return CheckResult(false, 0.0, "No ping binary found (iputils ping required)")
-    return pingWithBinary(binary, config.host, timeoutSeconds)
-}
-
-/**
- * Runs `ping -c 1 -W <timeout> -n -- <host>`. UP/DOWN comes from the exit code (0 reply, 1 no reply, 2 error);
- * the round-trip time is parsed from the `time=` field. A process that outlives the timeout is killed.
- */
-private suspend fun pingWithBinary(binary: String, host: String, timeoutSeconds: Long): CheckResult {
+suspend fun executePingCheck(check: PingCheck, timeoutSeconds: Long, binary: String = PING_BINARY): CheckResult {
     val timeoutMillis = timeoutSeconds.secondsToMillis()
     val startNanos = System.nanoTime()
+    val timedOut = "Ping to ${check.host} timed out after $timeoutSeconds s"
     val outcome = blockingWithTimeout(timeoutMillis + 2 * PING_GRACE_MS) {
-        runCatching { runPingProcess(binary, host, timeoutSeconds, timeoutMillis + PING_GRACE_MS) }
-    } ?: return CheckResult(false, elapsedMillisSince(startNanos), "Ping to $host timed out after $timeoutSeconds s")
+        runCatching { runPingProcess(binary, check.host, timeoutSeconds, timeoutMillis + PING_GRACE_MS) }
+    } ?: return CheckResult(false, elapsedMillisSince(startNanos), timedOut)
 
     return outcome.fold(
         onSuccess = { (exitCode, output) ->
-            if (exitCode == null) CheckResult(false, elapsedMillisSince(startNanos), "Ping to $host timed out after $timeoutSeconds s (process killed)")
+            if (exitCode == null) CheckResult(false, elapsedMillisSince(startNanos), timedOut)
             else parsePingOutput(exitCode, output, timeoutSeconds, elapsedMillisSince(startNanos))
         },
         onFailure = { CheckResult(false, elapsedMillisSince(startNanos), "Could not run $binary: ${it.message}") }
@@ -97,16 +74,3 @@ fun parsePingOutput(exitCode: Int, output: String, timeoutSeconds: Long, fallbac
         }
     }
 }
-
-/**
- * Verifies once at start that [binary] can actually send ICMP (one echo request to loopback).
- *
- * @return null when ICMP works, otherwise a human-readable reason.
- */
-fun probeIcmp(binary: String): String? = runCatching { runPingProcess(binary, "127.0.0.1", 1, 3000) }.fold(
-    onSuccess = { (exitCode, output) ->
-        if (exitCode == 0) null
-        else "$binary cannot ping loopback (exit $exitCode): ${output.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: "no output"}"
-    },
-    onFailure = { "$binary could not be started: ${it.message}" }
-)

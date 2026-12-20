@@ -2,38 +2,25 @@ package bayern.kickner.argos.notify
 
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class TemplateTest : FunSpec({
 
-    test("replaces all placeholders in template") {
-        val template = """{"text": "{{monitorName}} is {{status}}"}"""
-        val result = renderTemplate(template, mapOf("monitorName" to "API", "status" to "DOWN"))
-        result shouldBe """{"text": "API is DOWN"}"""
+    test("replaces placeholders and keeps unknown ones") {
+        renderTemplate("{{status}}: {{subject}} {{other}}", mapOf("status" to "DOWN", "subject" to "X"), escapeJson = false) shouldBe "DOWN: X {{other}}"
     }
 
-    test("leaves unknown placeholders intact") {
-        val result = renderTemplate("{{unknown}}", emptyMap())
-        result shouldBe "{{unknown}}"
+    test("a value that contains a placeholder is not expanded again") {
+        renderTemplate("{{body}}", mapOf("body" to "{{subject}}", "subject" to "X"), escapeJson = false) shouldBe "{{subject}}"
     }
 
-    test("a placeholder inside a value is inserted literally, never expanded again") {
-        // body is listed first on purpose: a sequential replace would expand the {{status}} it carries afterwards
-        val result = renderTemplate("{{status}} {{body}}", mapOf("body" to "error {{status}} {{monitorId}}", "status" to "DOWN"))
-        result shouldBe "DOWN error {{status}} {{monitorId}}"
-    }
-
-    test("dollar signs and backslashes in values survive untouched") {
-        renderTemplate("{{body}}", mapOf("body" to "cost $1 \\ \$2")) shouldBe "cost $1 \\ \$2"
-    }
-
-    test("jsonEscape escapes quotes, backslashes, newlines and control characters") {
-        jsonEscape("""say "hi"\ line1
-line2	tab""" + "\u0001") shouldBe """say \"hi\"\\ line1\nline2\ttab\u0001"""
-    }
-
-    test("renderTemplate escapes values for JSON when requested") {
-        val template = """{"text": "{{body}}"}"""
-        val result = renderTemplate(template, mapOf("body" to "Connection \"refused\"\nline2"), escapeJson = true)
-        result shouldBe """{"text": "Connection \"refused\"\nline2"}"""
+    test("escaped values survive a JSON round trip") {
+        val nasty = "\"quoted\" \\ back\nline\ttab \u0001 ü 🚨"
+        val json = renderTemplate("""{"a": "{{body}}"}""", mapOf("body" to nasty), escapeJson = true)
+        Json.parseToJsonElement(json).jsonObject.getValue("a").jsonPrimitive.content shouldBe nasty
+        jsonEscape("\"") shouldBe "\\\""
+        jsonEscape("") shouldBe ""
     }
 })

@@ -10,16 +10,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "BlockingTimeout"
 
-/** Threads for blocking JDK network calls. A saturated pool is logged; it never touches database or mail threads. */
+/** Threads for blocking JDK network calls. A saturated pool is logged. */
 const val CHECK_THREADS = 64
 
 /** Queueing longer than this means the pool is exhausted by calls stuck in the OS (typically a DNS outage). */
 private const val QUEUE_WARN_MILLIS = 1_000L
 
-/**
- * Own view of Dispatchers.IO: views are not bounded by the 64-thread IO limit, so exhausting this pool leaves
- * `db/Database.kt`'s read view and the mail view untouched — a DNS outage no longer stalls status pages.
- */
+/** Own view of Dispatchers.IO: calls stuck in the OS cannot use up the threads that write `state.json`. */
 private val checkDispatcher = Dispatchers.IO.limitedParallelism(CHECK_THREADS)
 
 /**

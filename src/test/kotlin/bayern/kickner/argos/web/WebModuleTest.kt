@@ -1,300 +1,118 @@
 package bayern.kickner.argos.web
 
-import bayern.kickner.argos.config.*
-import bayern.kickner.argos.db.DaySummary
-import io.kotest.assertions.withClue
+import bayern.kickner.argos.checks.CheckResult
+import bayern.kickner.argos.config.AppConfig
+import bayern.kickner.argos.config.WebhookConfig
+import bayern.kickner.argos.notify.Alert
+import bayern.kickner.argos.notify.Notifier
+import bayern.kickner.argos.state.StateStore
+import bayern.kickner.argos.testConfig
+import bayern.kickner.argos.testMonitor
 import io.kotest.core.spec.style.FunSpec
-import io.kotest.matchers.collections.shouldContain
-import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
+import io.ktor.client.*
+import io.ktor.client.engine.mock.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
-import kotlinx.serialization.json.Json
-import java.io.File
-import java.net.URI
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
+import java.nio.file.Files
+import java.time.Duration
 import java.time.Instant
-import java.time.LocalDate
 
-private val config = AppConfig(
-    monitors = listOf(
-        MonitorConfig("m1", "Public API", 60, 10, TcpCheckConfig("h", 1)),
-        MonitorConfig("m2", "Database", 60, 10, TcpCheckConfig("h", 2))
-    ),
-    statusPages = listOf(
-        StatusPageConfig("public", "Public Status", listOf("m1", "m2")),
-        StatusPageConfig("private", "Private Status", listOf("m1"), BasicAuthConfig("admin", "secret"))
-    )
-)
+private class Harness(val config: AppConfig) {
+    val store = StateStore.open(Files.createTempDirectory("argos-web").toString())
+    val scope = CoroutineScope(SupervisorJob())
+    val notifier = Notifier(config.webhooks, HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) }), scope, emptyList())
+    val health = Health(store, notifier)
 
-private val today = LocalDate.parse("2026-01-01")
-private val cleanHistory = List(HISTORY_DAYS) { DaySummary(today.minusDays(HISTORY_DAYS - 1L - it), 10, 0, 20.0) }
-private val troubledHistory = cleanHistory.dropLast(1) + DaySummary(today, 10, 4, 900.0)
-
-private val allStatuses = listOf(
-    MonitorStatus("m1", "Public API", MonitorState.UP, Instant.parse("2026-01-01T12:00:00Z"), 0.036, null, cleanHistory),
-    MonitorStatus("m2", "Database", MonitorState.DOWN, Instant.parse("2026-01-01T12:00:30Z"), 5000.0, "Connection refused <script>", troubledHistory)
-)
-
-private val statusSource = StatusSource { page -> allStatuses.filter { it.id in page.monitorIds } }
+    fun web(block: suspend ApplicationTestBuilder.() -> Unit) = testApplication {
+        application { argos(config, store, health) }
+        block()
+    }
+}
 
 class WebModuleTest : FunSpec({
 
-    test("status page shows monitor names, state, latency and last check time") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
+    test("the status page shows public monitors with state, uptime and latency") {
+        val harness = Harness(testConfig(listOf(testMonitor("Web"), testMonitor("Database"), testMonitor("Router", public = false))))
+        val at = Instant.now()
+        harness.store.record("Web", CheckResult(true, 0.036, null), at, 1)
+        harness.store.record("Database", CheckResult(true, 20.0, null), at, 1)
+        harness.store.record("Database", CheckResult(false, 5000.0, "db.internal:5432 refused"), at, 1)
+        harness.store.record("Router", CheckResult(false, 1.0, null), at, 1)
 
-            val html = client.get("/status/public").bodyAsText()
-
-            html shouldContain "Public API"
-            html shouldContain "Database"
-            html shouldContain "UP"
-            html shouldContain "DOWN"
-            html shouldContain "0.04 ms"
-            html shouldContain "5000 ms"
-            html shouldContain "01.01.2026 12:00:30 UTC"
-            html shouldNotContain "2026-01-01T12:00:30Z"
-        }
-    }
-
-    test("status page draws a 30-day history chart per monitor, on public pages too") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-
-            val html = client.get("/status/public").bodyAsText()
-
+        harness.web {
+            val response = client.get("/")
+            val html = response.bodyAsText()
+            html shouldContain "Test status"
+            html shouldContain "1 of 2 services down"
+            html shouldContain "100 % up in 30 days, 0.04 ms, checked "
+            html shouldContain "50.00 % up in 30 days, 5000 ms, checked "
             Regex("<svg class=\"history\"").findAll(html).count() shouldBe 2
-            Regex("class=\"bar-failed\"").findAll(html).count() shouldBe 1
-            html shouldContain "01.01.2026: 60.0 % up, 4/10 failed, avg 900 ms"
+            // Neither hidden monitors nor error texts, the page is public
+            html shouldNotContain "Router"
+            html shouldNotContain "db.internal"
+            html shouldNotContain "<script"
+            response.headers["Content-Security-Policy"]!! shouldContain "default-src 'none'"
+            response.headers["X-Content-Type-Options"] shouldBe "nosniff"
         }
     }
 
-    test("protected status page HTML-escapes error messages") {
-        val protectedConfig = config.copy(
-            statusPages = listOf(
-                StatusPageConfig(
-                    "both",
-                    "Both",
-                    listOf("m1", "m2"),
-                    BasicAuthConfig("admin", "secret")
-                )
-            )
-        )
-        testApplication {
-            application { configureWeb(protectedConfig, statusSource) }
+    test("the summary only claims that all is well once everything was checked") {
+        val harness = Harness(testConfig(listOf(testMonitor("A"), testMonitor("B"))))
+        harness.store.record("A", CheckResult(true, 1.0, null), Instant.now(), 1)
+        harness.web { client.get("/").bodyAsText() shouldContain "Waiting for the first checks" }
+        harness.store.record("B", CheckResult(true, 1.0, null), Instant.now(), 1)
+        harness.web { client.get("/").bodyAsText() shouldContain "All services are up" }
+    }
 
-            val html = client.get("/status/both") { basicAuth("admin", "secret") }.bodyAsText()
-
-            html shouldContain "&lt;script&gt;"
-            html shouldNotContain "<script>"
+    test("names are escaped") {
+        Harness(testConfig(listOf(testMonitor("<script>alert(1)</script>")))).web {
+            client.get("/").bodyAsText() shouldContain "&lt;script&gt;"
         }
     }
 
-    test("public status page shows state but hides error details, protected page shows them") {
-        val protectedConfig = config.copy(
-            statusPages = config.statusPages + StatusPageConfig(
-                "both",
-                "Both",
-                listOf("m1", "m2"),
-                BasicAuthConfig("admin", "secret")
-            )
-        )
-        testApplication {
-            application { configureWeb(protectedConfig, statusSource) }
-
-            val public = client.get("/status/public").bodyAsText()
-            public shouldContain "DOWN"
-            public shouldNotContain "Connection refused"
-
-            val protected = client.get("/status/both") { basicAuth("admin", "secret") }.bodyAsText()
-            protected shouldContain "Connection refused"
+    test("healthz is ok after a save, also while a monitor is DOWN") {
+        val harness = Harness(testConfig(listOf(testMonitor("Web"))))
+        harness.store.record("Web", CheckResult(false, 1.0, null), Instant.now(), 1)
+        harness.store.save()
+        harness.web {
+            client.get("/healthz").status shouldBe HttpStatusCode.OK
+            client.get("/healthz").bodyAsText() shouldBe "ok"
         }
     }
 
-    test("status page only lists the monitors assigned to it") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
+    test("healthz fails when nothing was saved for two minutes") {
+        val harness = Harness(testConfig(listOf(testMonitor("Web"))))
+        harness.store.save(Instant.now().minus(Duration.ofMinutes(2)))
+        harness.web { client.get("/healthz").status shouldBe HttpStatusCode.ServiceUnavailable }
+    }
 
-            val html = client.get("/status/private") { basicAuth("admin", "secret") }.bodyAsText()
+    test("healthz fails after an alert got lost, without naming the webhook") {
+        val harness = Harness(testConfig(listOf(testMonitor("Web")), listOf(WebhookConfig("http://knot.internal/hook"))))
+        harness.store.save()
+        harness.notifier.send(Alert("DOWN", "Web", "s", "b"))
+        harness.scope.coroutineContext.job.children.toList().joinAll()
 
-            html shouldContain "Public API"
-            html shouldNotContain "Database"
+        harness.web {
+            val response = client.get("/healthz")
+            response.status shouldBe HttpStatusCode.ServiceUnavailable
+            response.bodyAsText() shouldContain "could not be delivered"
+            response.bodyAsText() shouldNotContain "knot.internal"
         }
     }
 
-    test("protected status page requires valid Basic Auth credentials") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-
-            client.get("/status/private").status shouldBe HttpStatusCode.Unauthorized
-            client.get("/status/private") { basicAuth("admin", "wrong") }.status shouldBe HttpStatusCode.Unauthorized
-            client.get("/status/private") { basicAuth("other", "secret") }.status shouldBe HttpStatusCode.Unauthorized
-            client.get("/status/private") { basicAuth("admin", "secret") }.status shouldBe HttpStatusCode.OK
-        }
-    }
-
-    test("without a config the root answers 503 with the category only — details stay in the log — and the setup page is served") {
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.ValidationError(listOf("Monitor 'x': intervalSeconds must be positive", "Monitor 'db': host 'db.internal.corp' must be a hostname"))) }
-
-            val root = client.get("/")
-            root.status shouldBe HttpStatusCode.ServiceUnavailable
-            root.bodyAsText() shouldContain "/setup"
-            root.bodyAsText() shouldContain "invalid (2 issue(s))"
-            root.bodyAsText() shouldContain "server log"
-            root.bodyAsText() shouldNotContain "intervalSeconds"
-            root.bodyAsText() shouldNotContain "db.internal.corp"
-            client.get("/setup").status shouldBe HttpStatusCode.OK
-            client.get("/status/public").status shouldBe HttpStatusCode.NotFound
-        }
-    }
-
-    test("parse errors, unreadable files and an unusable data directory are reported without their details") {
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.ParseError("Failed to parse type 'Int' for input 'geheim'")) }
-            client.get("/").bodyAsText().let { it shouldContain "could not be parsed"; it shouldNotContain "geheim" }
-        }
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.Unreadable("/opt/argos/config.json (Permission denied)")) }
-            client.get("/").bodyAsText().let { it shouldContain "could not be read"; it shouldNotContain "/opt/argos" }
-        }
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.DataDirUnusable("'/opt/argos/data' is not a writable directory")) }
-            val root = client.get("/")
-            root.status shouldBe HttpStatusCode.ServiceUnavailable
-            root.bodyAsText().let { it shouldContain "data directory"; it shouldNotContain "/opt/argos" }
-        }
-    }
-
-    test("every response carries nosniff; only authenticated status pages are marked no-store") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-
-            client.get("/").headers["X-Content-Type-Options"] shouldBe "nosniff"
-            client.get("/setup").headers["X-Content-Type-Options"] shouldBe "nosniff"
-            client.get("/status/public").headers[HttpHeaders.CacheControl].shouldBeNull()
-            client.get("/status/private") { basicAuth("admin", "secret") }.headers[HttpHeaders.CacheControl] shouldBe "no-store"
-        }
-    }
-
-    test("every script and stylesheet the setup page references resolves from /setup, with and without a config") {
-        listOf(config, null).forEach { current ->
-            testApplication {
-                application { configureWeb(current, statusSource) }
-
-                val html = client.get("/setup").bodyAsText()
-                val references = Regex("""(?:src|href)="([^"]+)"""").findAll(html).map { it.groupValues[1] }.toList()
-                references shouldContain "/setup/editor.js"
-                references shouldContain "/setup/editor.css"
-                references shouldContain "/setup/favicon.svg"
-                // External links (the field reference on GitHub) are not served by Argos
-                references.filterNot { URI(it).isAbsolute }.forEach { reference ->
-                    val resolved = URI("http://localhost/setup").resolve(reference).path
-                    withClue("$reference resolved from /setup as $resolved") { client.get(resolved).status shouldBe HttpStatusCode.OK }
-                }
-            }
-        }
-    }
-
-    test("status page includes favicon and nav-icon brand header") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            val html = client.get("/status/public").bodyAsText()
-            html shouldContain "/setup/favicon.svg"
-            html shouldContain "class=\"nav-icon\""
-        }
-    }
-
-    test("a missing config file is reported without exposing the path") {
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.FileNotFound("/opt/argos/config.json")) }
-
-            val root = client.get("/")
-            root.status shouldBe HttpStatusCode.ServiceUnavailable
-            root.bodyAsText() shouldContain "not found"
-            root.bodyAsText() shouldNotContain "/opt/argos"
-        }
-    }
-
-    test("with a valid config the root answers 200") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            client.get("/").status shouldBe HttpStatusCode.OK
-        }
-    }
-
-    // The setup page (static/editor.js) POSTs its draft config.json here instead of carrying its own copy of
-    // ConfigLoader.validate in JavaScript. Nothing here is ever written or read on the server; see
-    // config/ConfigLoaderTest.kt for the rule-by-rule coverage of validateConfigJson itself.
-    test("POST /setup/validate answers no issues for a config loadConfig would accept") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            val response = client.post("/setup/validate") {
-                contentType(ContentType.Application.Json)
-                setBody("""{"monitors":[{"id":"m1","name":"M","intervalSeconds":60,"timeoutSeconds":10,"check":{"type":"tcp","host":"h","port":1}}]}""")
-            }
-            response.status shouldBe HttpStatusCode.OK
-            response.headers["Content-Type"] shouldContain "application/json"
-            response.bodyAsText() shouldBe """{"issues":[]}"""
-        }
-    }
-
-    test("POST /setup/validate reports the same rule violations ConfigLoader.validate would") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            val response = client.post("/setup/validate") {
-                contentType(ContentType.Application.Json)
-                setBody("""{"monitors":[{"id":"bad id","name":"M","intervalSeconds":60,"timeoutSeconds":10,"check":{"type":"tcp","host":"h","port":1}}]}""")
-            }
-            response.bodyAsText() shouldContain "Monitor ID 'bad id' must match [A-Za-z0-9_.-] and be 1-64 characters long"
-        }
-    }
-
-    test("POST /setup/validate works in bootstrap mode too — it must, since that is when /setup matters most") {
-        testApplication {
-            application { configureWeb(null, statusSource, ConfigError.FileNotFound("/opt/argos/config.json")) }
-            val response = client.post("/setup/validate") {
-                contentType(ContentType.Application.Json)
-                setBody("{}")
-            }
-            response.status shouldBe HttpStatusCode.OK
-            response.bodyAsText() shouldBe """{"issues":[]}"""
-        }
-    }
-
-    test("POST /setup/validate rejects a body over 1 MiB with 413 instead of parsing it") {
-        testApplication {
-            application { configureWeb(config, statusSource) }
-            val response = client.post("/setup/validate") {
-                contentType(ContentType.Application.Json)
-                setBody("x".repeat(2 * 1024 * 1024))
-            }
-            response.status shouldBe HttpStatusCode.PayloadTooLarge
-        }
-    }
-
-    // editor.js loads this file into the editor; the README shows the same document as its example
-    test("the example served at /setup/example.json is the README example and passes POST /setup/validate, also in bootstrap mode") {
-        val readmeExample = File("README.md").readText()
-            .substringAfter("### Example `config.json`").substringAfter("```json\n").substringBefore("\n```")
-        listOf(config, null).forEach { current ->
-            testApplication {
-                application { configureWeb(current, statusSource) }
-
-                val example = client.get("/setup/example.json")
-                example.status shouldBe HttpStatusCode.OK
-                example.headers["Content-Type"] shouldContain "application/json"
-                Json.parseToJsonElement(example.bodyAsText()) shouldBe Json.parseToJsonElement(readmeExample)
-
-                val response = client.post("/setup/validate") {
-                    contentType(ContentType.Application.Json)
-                    setBody(example.bodyAsText())
-                }
-                response.bodyAsText() shouldBe """{"issues":[]}"""
-            }
+    test("the favicon is served, removed pages are gone") {
+        Harness(testConfig(listOf(testMonitor("Web")))).web {
+            client.get("/static/favicon.svg").status shouldBe HttpStatusCode.OK
+            listOf("/setup", "/setup/validate", "/status/public").forEach { client.get(it).status shouldBe HttpStatusCode.NotFound }
         }
     }
 })

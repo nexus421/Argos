@@ -42,10 +42,9 @@ bin/
 .DS_Store
 
 ### Argos Runtime ###
-# SQLite data and the config with SMTP passwords / webhook tokens
-data/
-test-data/
-config.json
-*.db
-*.db-wal
-*.db-shm
+# State and the config with webhook tokens
+/data/
+/config.json
+
+### Claude Code ###
+.claude/settings.local.json

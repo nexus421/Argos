@@ -1,0 +1,13 @@
+# Keeps the actions in .github/workflows current. They are pinned to commit hashes, Dependabot replaces the hash and
+# the version comment behind it. At most one pull request a week for all of them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    assignees:
+      - nexus421
+    groups:
+      actions:
+        patterns: ["*"]

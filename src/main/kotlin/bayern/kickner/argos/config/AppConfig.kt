@@ -1,142 +1,82 @@
 package bayern.kickner.argos.config
 
-import kotlinx.serialization.SerialName
+import io.ktor.http.*
 import kotlinx.serialization.Serializable
 
 /**
- * Configuration for a single monitored target.
+ * The validated configuration Argos runs with. Only [parseConfig] creates it, so every value in here is usable.
  *
- * @property id Unique identifier for the monitor.
- * @property name Human-readable name of the monitor.
- * @property intervalSeconds Execution interval in seconds.
- * @property timeoutSeconds Timeout in seconds before a check attempt fails.
- * @property check Specific check definition (HTTP, TCP, Ping, DNS).
- * @property notificationChannelIds Optional list of channel IDs to notify. If null (or omitted), all channels are
- * notified; an empty list deliberately silences the monitor (e.g. a status-page-only monitor).
+ * @property title Heading of the status page.
+ * @property failuresBeforeAlert Failed checks in a row that make a monitor DOWN.
+ * @property dataDir Directory of `state.json`.
  */
-@Serializable
-data class MonitorConfig(
-    val id: String,
-    val name: String,
-    val intervalSeconds: Long,
-    val timeoutSeconds: Long,
-    val check: CheckConfig,
-    val notificationChannelIds: List<String>? = null
-)
-
-/**
- * Transport encryption mode for an SMTP channel. The server certificate's hostname is always verified when TLS is used.
- */
-@Serializable
-enum class SmtpTls {
-    /** STARTTLS is required; the connection fails if the server does not offer it (typically port 587). */
-    @SerialName("starttls") STARTTLS,
-
-    /** Implicit TLS from the first byte (typically port 465). */
-    @SerialName("ssl") SSL,
-
-    /** No encryption at all — credentials travel in plaintext. Only for trusted internal relays. */
-    @SerialName("none") NONE
-}
-
-/**
- * SMTP notification channel configuration.
- *
- * @property id Unique channel identifier.
- * @property host SMTP server hostname.
- * @property port SMTP server port.
- * @property username Authentication username. Blank disables SMTP AUTH.
- * @property password Authentication password.
- * @property from Sender email address.
- * @property to List of recipient email addresses.
- * @property systemEvents Whether general system lifecycle events should be sent to this channel.
- * @property tls Transport encryption mode, defaults to required STARTTLS.
- */
-@Serializable
-data class SmtpConfig(
-    val id: String,
+data class AppConfig(
+    val title: String,
     val host: String,
     val port: Int,
-    val username: String,
-    val password: String,
-    val from: String,
-    val to: List<String>,
-    val systemEvents: Boolean = true,
-    val tls: SmtpTls = SmtpTls.STARTTLS
+    val dataDir: String,
+    val failuresBeforeAlert: Int,
+    val monitors: List<Monitor>,
+    val webhooks: List<WebhookConfig>
 )
 
 /**
- * Webhook notification channel configuration.
+ * One monitored service.
  *
- * @property id Unique channel identifier.
- * @property url Target webhook URL.
- * @property method HTTP method (defaults to POST).
- * @property headers Custom request headers.
- * @property bodyTemplate Body template with placeholder support (e.g. {{monitorName}}).
- * @property systemEvents Whether general system lifecycle events should be sent to this channel.
+ * @property name Display name and key of the history, unique.
+ * @property intervalSeconds Pause between two checks.
+ * @property timeoutSeconds Time limit of one check, name resolution included.
+ * @property public Whether the status page shows the monitor. Alerts are sent either way.
+ */
+data class Monitor(
+    val name: String,
+    val check: Check,
+    val intervalSeconds: Long,
+    val timeoutSeconds: Long,
+    val public: Boolean
+)
+
+/** What a monitor checks. */
+sealed interface Check
+
+/**
+ * GET on [url], redirects are not followed.
+ *
+ * @property status Accepted status codes.
+ * @property contains Text the body has to contain, upper and lower case do not matter. `null` ignores the body.
+ */
+data class HttpCheck(
+    val url: String,
+    val status: List<Int> = listOf(200),
+    val contains: String? = null,
+    val headers: Map<String, String> = emptyMap()
+) : Check
+
+/** Opens a TCP connection to [port] on [host]. */
+data class TcpCheck(val host: String, val port: Int) : Check
+
+/** One ICMP echo request to [host]. */
+data class PingCheck(val host: String) : Check
+
+/** Body sent when a webhook has no template: exactly what KNot expects. */
+const val KNOT_BODY = """{"subject": "{{subject}}", "body": "{{body}}"}"""
+
+/**
+ * A webhook that receives every alert.
+ *
+ * @property headers Extra request headers, for example KNot's `X-API-Key`.
+ * @property body Template with `{{subject}}`, `{{body}}`, `{{status}}` and `{{monitor}}`.
  */
 @Serializable
 data class WebhookConfig(
-    val id: String,
     val url: String,
-    val method: String = "POST",
     val headers: Map<String, String> = emptyMap(),
-    val bodyTemplate: String,
-    val systemEvents: Boolean = true
-)
+    val body: String = KNOT_BODY
+) {
+    /** The configured `Content-Type`, JSON when there is none. */
+    val contentType: String
+        get() = headers.entries.firstOrNull { it.key.equals(HttpHeaders.ContentType, ignoreCase = true) }?.value ?: "application/json"
 
-/**
- * HTTP Basic Authentication credentials for protecting a status page.
- *
- * @property username Allowed username.
- * @property password Allowed password, in plain text like the SMTP passwords — `config.json` is the secret store.
- */
-@Serializable
-data class BasicAuthConfig(
-    val username: String,
-    val password: String
-)
-
-/**
- * Configuration for a public or protected status page.
- *
- * @property id URL path identifier (e.g. "public" for /status/public).
- * @property name Page title displayed to visitors.
- * @property monitorIds List of monitor IDs included on this status page.
- * @property basicAuth Optional credentials to require authentication.
- */
-@Serializable
-data class StatusPageConfig(
-    val id: String,
-    val name: String,
-    val monitorIds: List<String>,
-    val basicAuth: BasicAuthConfig? = null
-)
-
-/**
- * Root application configuration.
- *
- * @property monitors List of configured monitors.
- * @property smtpChannels Configured SMTP notification channels.
- * @property webhookChannels Configured webhook notification channels.
- * @property statusPages Configured status pages.
- * @property retentionDays Number of days to keep historical check results in SQLite.
- * @property flappingThreshold Number of consecutive check failures required before sending a DOWN alert.
- * @property heartbeatGapMinutesThreshold Maximum expected downtime in minutes before reporting an unplanned restart.
- * @property dataDir Directory where SQLite databases and files are stored.
- * @property webHost Interface the HTTP server binds to. Use 127.0.0.1 when a local reverse proxy is in front.
- * @property webPort Port the HTTP server listens on.
- */
-@Serializable
-data class AppConfig(
-    val monitors: List<MonitorConfig> = emptyList(),
-    val smtpChannels: List<SmtpConfig> = emptyList(),
-    val webhookChannels: List<WebhookConfig> = emptyList(),
-    val statusPages: List<StatusPageConfig> = emptyList(),
-    val retentionDays: Int = 365,
-    val flappingThreshold: Int = 3,
-    val heartbeatGapMinutesThreshold: Int = 2,
-    val dataDir: String = "./data",
-    val webHost: String = "0.0.0.0",
-    val webPort: Int = 8080
-)
+    /** Whether values have to be escaped as JSON. */
+    val isJson: Boolean get() = contentType.trim().startsWith("application/json", ignoreCase = true)
+}

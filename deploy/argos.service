@@ -1,0 +1,33 @@
+[Unit]
+Description=Argos monitoring
+After=network-online.target
+Wants=network-online.target
+# A monitor should never give up starting, for example while its port is still taken
+StartLimitIntervalSec=0
+
+[Service]
+# A user that exists only while Argos runs, nobody has to create one. This also makes the whole system read-only for
+# Argos, gives it its own /tmp and sets NoNewPrivileges. Its data lives in /var/lib/argos.
+DynamicUser=yes
+StateDirectory=argos
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/argos
+# The config stays root's own file (webhook keys). systemd opens it as root and hands it to Argos on standard input,
+# Argos reads it once at startup. This mounts nothing, so it also works in an unprivileged container (LXC, Incus).
+StandardInput=file:/etc/argos/config.json
+ExecStart=/usr/bin/java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar /opt/argos/argos.jar config=-
+# The only privilege: ping needs it to send ICMP packets. Without ping monitors both lines can go.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+Restart=on-failure
+RestartSec=5
+# 64: unknown argument. 78: config or data directory rejected. A restart cannot fix either.
+# Fix it, then run `systemctl restart argos`.
+RestartPreventExitStatus=64 78
+# 143: the JVM's exit code after a SIGTERM (systemctl stop), which is a clean stop
+SuccessExitStatus=143
+UMask=0077
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

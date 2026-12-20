@@ -1,8 +1,8 @@
 package bayern.kickner.argos.web
 
-import bayern.kickner.argos.db.DaySummary
+import bayern.kickner.argos.state.Day
+import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val BAR_STEP = 10
@@ -14,16 +14,15 @@ private const val MAX_BAR_HEIGHT = CHART_HEIGHT - MIN_BAR_HEIGHT
 private val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 
 /**
- * Inline SVG with one bar per entry of [history]: height is the day's average latency relative to the slowest
- * day, colour tells whether any check failed, a grey stub marks a day without results (`checks == 0`). A day
- * whose checks all failed has no latency and is drawn full height so the outage is not a two-pixel line. The chart
- * stretches to its container (`preserveAspectRatio="none"`), which is harmless because it holds only rectangles.
+ * Inline SVG with one bar per day: the height is the average latency relative to the slowest day, red means at least
+ * one check failed, a grey stub is a day without checks. A day on which everything failed has no latency and is drawn
+ * at full height.
  *
- * Only numbers and dates end up in the markup, so nothing needs escaping and the chart is safe on public pages.
+ * Only numbers and dates end up in the markup, so nothing needs escaping.
  */
-fun renderHistorySvg(history: List<DaySummary>): String {
+fun renderHistorySvg(history: List<Day>): String {
     val slowest = history.mapNotNull { it.averageOkMillis }.maxOrNull() ?: 0.0
-    // Guards the NaN of 0.0 / 0.0 (every successful check at 0.000 ms), which roundToInt would throw on
+    // Guards the NaN of 0.0 / 0.0, on which roundToInt would throw
     fun scaled(average: Double) = if (slowest > 0.0) (average / slowest * MAX_BAR_HEIGHT).roundToInt().coerceAtLeast(MIN_BAR_HEIGHT) else MIN_BAR_HEIGHT
     val bars = history.mapIndexed { index, day ->
         val average = day.averageOkMillis
@@ -38,10 +37,9 @@ fun renderHistorySvg(history: List<DaySummary>): String {
     return """<svg class="history" viewBox="0 0 ${history.size * BAR_STEP} $CHART_HEIGHT" preserveAspectRatio="none" role="img" aria-label="${history.size}-day history">${bars.joinToString("")}</svg>"""
 }
 
-private fun DaySummary.tooltip(): String {
-    val date = dayFormat.format(day)
-    if (checks == 0) return "$date: no data"
-    val uptime = String.format(Locale.ROOT, "%.1f %%", (checks - failed) * 100.0 / checks)
+private fun Day.tooltip(): String {
+    val day = dayFormat.format(LocalDate.parse(date))
+    val uptime = formatUptime(listOf(this)) ?: return "$day: no data"
     val latency = averageOkMillis?.let { formatLatency(it) } ?: "–"
-    return "$date: $uptime up, $failed/$checks failed, avg $latency"
+    return "$day: $uptime up, $failed of $checks checks failed, avg $latency"
 }

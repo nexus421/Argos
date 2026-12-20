@@ -1,268 +1,189 @@
 package bayern.kickner.argos.config
 
-import kotlinx.serialization.json.*
-import kotnexlib.ResultOf2
+import bayern.kickner.argos.ResultOf2
+import bayern.kickner.argos.notify.PLACEHOLDERS
+import bayern.kickner.argos.notify.placeholdersIn
+import bayern.kickner.argos.notify.renderTemplate
+import io.ktor.http.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.io.File
-import java.net.InetAddress
+import java.io.InputStream
 
-/**
- * Represents failure reasons when loading application configuration.
- */
-sealed interface ConfigError {
-    /** JSON syntax or structural decoding error. */
-    data class ParseError(val message: String) : ConfigError
+/** The `config=` value that reads the config from standard input, as systemd's `StandardInput=file:` hands it over. */
+const val CONFIG_FROM_STDIN = "-"
 
-    /** Business logic validation error with details. */
-    data class ValidationError(val issues: List<String>) : ConfigError
+/** Longest interval and timeout: one day. */
+private const val MAX_SECONDS = 86_400L
 
-    /** The configuration file does not exist at the given path. */
-    data class FileNotFound(val path: String) : ConfigError
-
-    /** The file exists but could not be read (permissions, I/O). [reason] may contain the path — log only. */
-    data class Unreadable(val reason: String) : ConfigError
-
-    /** The configuration is fine but `dataDir` could not be opened as a database directory. */
-    data class DataDirUnusable(val reason: String) : ConfigError
-}
-
-private val json = Json {
-    ignoreUnknownKeys = true // unknown keys are reported by unknownFieldIssues with a path instead
-    isLenient = true
-    classDiscriminator = "type"
-}
-
-/** Allowed shape for monitor, channel and status page IDs — they end up in DB columns, routes and log lines. */
-private val idPattern = Regex("[A-Za-z0-9_.-]{1,64}")
-
-/** Hostnames and IPv4/IPv6 literals (with optional zone ID); must not start with '-' as hosts become process arguments. */
+/** Hostnames and IP addresses. Must not start with '-', the host becomes an argument of `ping`. */
 private val hostPattern = Regex("[A-Za-z0-9:][A-Za-z0-9._:%-]{0,253}")
 
-/** http(s) with a non-empty, whitespace-free remainder; Ktor rejects anything else at request time. */
-private val urlPattern = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+private val urlPattern = Regex("https?://[^\\s/]\\S*", RegexOption.IGNORE_CASE)
 
-/** Plain method token; `HttpMethod.parse` would accept anything, including an empty string. */
-private val methodPattern = Regex("[A-Za-z]{1,16}")
+/** `host:port` or `[IPv6]:port`. */
+private val tcpPattern = Regex("""(?:\[([^\[\]]+)]|([^:\[\]]+)):(\d{1,5})""")
 
-/** `local@domain` or `Display Name <local@domain>`, no whitespace around the '@'. Jakarta Mail is the authority, this catches the typos. */
-private val emailPattern = Regex("(?:[^<>@]*<[^\\s<>@]+@[^\\s<>@]+>|[^\\s<>@]+@[^\\s<>@]+)")
-
-private val ROOT_KEYS = setOf(
-    "monitors", "smtpChannels", "webhookChannels", "statusPages", "retentionDays", "flappingThreshold",
-    "heartbeatGapMinutesThreshold", "dataDir", "webHost", "webPort"
+/** The file as written by the user. [toAppConfig] turns it into an [AppConfig]. */
+@Serializable
+private data class ConfigFile(
+    val title: String = "Service Status",
+    val host: String = "127.0.0.1",
+    val port: Int = 8081,
+    val dataDir: String = "data",
+    val failuresBeforeAlert: Int = 3,
+    val monitors: List<MonitorEntry> = emptyList(),
+    val webhooks: List<WebhookConfig> = emptyList()
 )
-private val MONITOR_KEYS = setOf("id", "name", "intervalSeconds", "timeoutSeconds", "check", "notificationChannelIds")
-private val CHECK_KEYS = mapOf(
-    "http" to setOf("type", "url", "method", "headers", "expectedStatusCodes", "bodyRegex", "followRedirects"),
-    "tcp" to setOf("type", "host", "port"),
-    "ping" to setOf("type", "host"),
-    "dns" to setOf("type", "hostname", "expectedIp")
+
+/** One monitor in the file: exactly one of [http], [tcp] and [ping] names the target. */
+@Serializable
+private data class MonitorEntry(
+    val name: String,
+    val http: String? = null,
+    val tcp: String? = null,
+    val ping: String? = null,
+    val status: List<Int>? = null,
+    val contains: String? = null,
+    val headers: Map<String, String>? = null,
+    val intervalSeconds: Long = 60,
+    val timeoutSeconds: Long = 10,
+    val public: Boolean = true
 )
-private val SMTP_KEYS = setOf("id", "host", "port", "username", "password", "from", "to", "systemEvents", "tls")
-private val WEBHOOK_KEYS = setOf("id", "url", "method", "headers", "bodyTemplate", "systemEvents")
-private val STATUS_PAGE_KEYS = setOf("id", "name", "monitorIds", "basicAuth")
-private val BASIC_AUTH_KEYS = setOf("username", "password")
 
 /**
- * Loads and validates configuration from the provided JSON file path.
+ * Loads the config file at [path], or reads it from [stdin] when [path] is [CONFIG_FROM_STDIN].
  *
- * @param path Path to the JSON configuration file.
- * @return [ResultOf2.Success] with [AppConfig] or [ResultOf2.Failure] with [ConfigError].
+ * Validation is strict: whatever could crash a check or silently swallow an alert is an error. All issues are
+ * collected into one message. Secrets never appear in it.
+ *
+ * @return the config, or a human-readable failure message.
  */
-fun loadConfig(path: String): ResultOf2<AppConfig, ConfigError> {
-    val file = File(path)
-    if (file.exists().not()) return ResultOf2.Failure(ConfigError.FileNotFound(path))
+fun loadConfig(path: String, stdin: InputStream = System.`in`): ResultOf2<AppConfig, String> {
+    val fromStdin = path == CONFIG_FROM_STDIN
+    val source = if (fromStdin) "on standard input" else File(path).absolutePath
+    val text = runCatching { if (fromStdin) stdin.readBytes().decodeToString() else File(path).readText() }
+        .getOrElse { return ResultOf2.Failure("Config $source could not be read: ${it.message}") }
 
-    // Kept apart from parse errors: an IOException message names the path, which must not end up on `/`
-    val text = runCatching { file.readText() }
-        .getOrElse { return ResultOf2.Failure(ConfigError.Unreadable(it.message ?: it::class.simpleName ?: "unknown")) }
-
-    return when (val parsed = parse(text)) {
-        is Parsed.Error -> ResultOf2.Failure(ConfigError.ParseError(parsed.message))
-        is Parsed.Ok -> {
-            val issues = unknownFieldIssues(parsed.tree) + validate(parsed.config)
-            if (issues.isNotEmpty()) ResultOf2.Failure(ConfigError.ValidationError(issues))
-            else ResultOf2.Success(parsed.config)
-        }
+    return when (val result = parseConfig(text)) {
+        is ResultOf2.Success -> result
+        is ResultOf2.Failure -> ResultOf2.Failure("Config $source is invalid:\n" + result.value.joinToString("\n") { "- $it" })
     }
 }
 
-/**
- * Validates a config JSON document exactly like [loadConfig], minus the file access — used by
- * `POST /setup/validate` (see `web/WebModule.kt`), so the setup page shows exactly the issues Argos would
- * report at startup without a second copy of the rules in JavaScript.
- */
-internal fun validateConfigJson(text: String): List<String> = when (val parsed = parse(text)) {
-    is Parsed.Error -> listOf("Could not parse JSON: ${parsed.message}")
-    is Parsed.Ok -> unknownFieldIssues(parsed.tree) + validate(parsed.config)
-}
+/** Parses and validates config [text]. A failure holds every issue found. */
+fun parseConfig(text: String): ResultOf2<AppConfig, List<String>> {
+    // The strict default of Json also rejects unknown fields, so a typo never falls back to a default silently
+    val file = runCatching { Json.decodeFromString<ConfigFile>(text) }
+        .getOrElse { return ResultOf2.Failure(listOf(sanitize(it.message))) }
 
-private sealed interface Parsed {
-    data class Ok(val tree: JsonElement, val config: AppConfig) : Parsed
-    data class Error(val message: String) : Parsed
-}
-
-private fun parse(text: String): Parsed {
-    val tree = runCatching { json.parseToJsonElement(text) }
-        .getOrElse { return Parsed.Error(sanitizeParseMessage(it.message)) }
-    val config = runCatching { json.decodeFromJsonElement<AppConfig>(tree) }
-        .getOrElse { return Parsed.Error(sanitizeParseMessage(it.message)) }
-    return Parsed.Ok(tree, config)
-}
-
-/**
- * kotlinx.serialization appends the offending JSON document ("JSON input: ...") to its messages.
- * The config contains SMTP passwords and webhook tokens, so that part must never reach the log.
- */
-private fun sanitizeParseMessage(message: String?): String =
-    message?.substringBefore("\nJSON input")?.substringBefore("JSON input:")?.trim().takeUnless { it.isNullOrBlank() } ?: "unknown"
-
-/**
- * Unknown keys are hard errors: a typo such as `basicauth` would otherwise silently fall back to the default —
- * here a public status page. Also reachable from the browser via [validateConfigJson] and `POST /setup/validate`.
- */
-private fun unknownFieldIssues(root: JsonElement): List<String> {
     val issues = mutableListOf<String>()
-
-    fun report(element: JsonElement?, known: Set<String>, where: String) {
-        val fields = element as? JsonObject ?: return
-        fields.keys.filterNot { it in known }.forEach { issues += "Unknown field '$it' in $where" }
-    }
-
-    fun objects(name: String): List<JsonElement> = (root as? JsonObject)?.get(name) as? JsonArray ?: emptyList()
-
-    report(root, ROOT_KEYS, "the top level")
-    objects("monitors").forEachIndexed { index, monitor ->
-        report(monitor, MONITOR_KEYS, "monitors[$index]")
-        val check = (monitor as? JsonObject)?.get("check")
-        val type = ((check as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull
-        type?.let { CHECK_KEYS[it] }?.let { known -> report(check, known, "monitors[$index].check") }
-    }
-    objects("smtpChannels").forEachIndexed { index, smtp -> report(smtp, SMTP_KEYS, "smtpChannels[$index]") }
-    objects("webhookChannels").forEachIndexed { index, webhook -> report(webhook, WEBHOOK_KEYS, "webhookChannels[$index]") }
-    objects("statusPages").forEachIndexed { index, page ->
-        report(page, STATUS_PAGE_KEYS, "statusPages[$index]")
-        report((page as? JsonObject)?.get("basicAuth"), BASIC_AUTH_KEYS, "statusPages[$index].basicAuth")
-    }
-    return issues
+    val config = file.toAppConfig(issues)
+    return if (issues.isEmpty()) ResultOf2.Success(config) else ResultOf2.Failure(issues)
 }
 
 /**
- * Validates IDs, numeric ranges, formats and cross references. Every issue is a hard error: a config that
- * passes validation must not be able to crash the scheduler, silently drop notifications or fail a check for
- * a reason that was visible in the file. Also reachable from the browser via [validateConfigJson] and
- * `POST /setup/validate` — the setup page no longer carries a second copy of these rules.
+ * Keeps only the first line of a kotlinx.serialization message: the following lines are either a developer hint or
+ * the document itself, which holds secrets.
  */
-private fun validate(config: AppConfig): List<String> {
-    val issues = mutableListOf<String>()
+private fun sanitize(message: String?): String =
+    message?.substringBefore("JSON input")?.lineSequence()?.first()?.trim()?.ifEmpty { null } ?: "not a valid JSON document"
 
-    fun checkId(kind: String, id: String) {
-        val valid = idPattern.matches(id)
-        if (valid.not()) issues += "$kind ID '$id' must match [A-Za-z0-9_.-] and be 1-64 characters long"
-        else if (id == "." || id == "..") issues += "$kind ID '$id' must not be '.' or '..'"
+private fun ConfigFile.toAppConfig(issues: MutableList<String>): AppConfig {
+    if (host.isBlank()) issues += "host must not be blank"
+    if (port !in 1..65535) issues += "port must be between 1 and 65535"
+    if (dataDir.isBlank()) issues += "dataDir must not be blank"
+    if (failuresBeforeAlert < 1) issues += "failuresBeforeAlert must be at least 1"
+    if (monitors.isEmpty()) issues += "monitors must not be empty"
+
+    val duplicates = monitors.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
+    duplicates.forEach { issues += "Monitor '$it': the name is used more than once" }
+
+    webhooks.forEachIndexed { index, webhook -> validateWebhook("Webhook ${index + 1}", webhook, issues) }
+
+    return AppConfig(title, host, port, dataDir, failuresBeforeAlert, monitors.mapNotNull { it.toMonitor(issues) }, webhooks)
+}
+
+private fun MonitorEntry.toMonitor(issues: MutableList<String>): Monitor? {
+    val owner = "Monitor '$name'"
+    if (name.isBlank()) issues += "$owner: name must not be blank"
+    if (intervalSeconds !in 1..MAX_SECONDS) issues += "$owner: intervalSeconds must be between 1 and $MAX_SECONDS"
+    if (timeoutSeconds < 1) issues += "$owner: timeoutSeconds must be at least 1"
+    if (timeoutSeconds >= intervalSeconds) issues += "$owner: timeoutSeconds ($timeoutSeconds) must be smaller than intervalSeconds ($intervalSeconds)"
+
+    val httpOnlyFields = status != null || contains != null || headers != null
+    if (http == null && httpOnlyFields) issues += "$owner: status, contains and headers only work with http"
+
+    val targets = listOfNotNull(http, tcp, ping)
+    if (targets.size != 1) {
+        issues += "$owner: needs exactly one of http, tcp or ping"
+        return null
     }
-
-    fun checkDuplicates(kind: String, ids: List<String>) {
-        val duplicates = ids.groupBy { it }.filterValues { it.size > 1 }.keys
-        if (duplicates.isNotEmpty()) issues += "Duplicate $kind IDs: $duplicates"
+    val check = when {
+        http != null -> httpCheck(owner, http, issues)
+        tcp != null -> tcpCheck(owner, tcp, issues)
+        else -> pingCheck(owner, targets.single(), issues)
     }
+    return check?.let { Monitor(name, it, intervalSeconds, timeoutSeconds, public) }
+}
 
-    fun checkHost(owner: String, host: String) {
-        val valid = hostPattern.matches(host)
-        if (valid.not()) issues += "$owner: host '$host' must be a hostname or IP address (letters, digits, '.', '-', ':', '%', not starting with '-')"
+private fun MonitorEntry.httpCheck(owner: String, url: String, issues: MutableList<String>): Check {
+    val codes = status ?: listOf(200)
+    validateUrl("$owner: http", url, issues)
+    validateHeaders(owner, headers.orEmpty(), issues)
+    if (codes.isEmpty()) issues += "$owner: status must not be empty"
+    val badCodes = codes.filterNot { it in 100..599 }
+    if (badCodes.isNotEmpty()) issues += "$owner: status $badCodes must be between 100 and 599"
+    if (contains?.isBlank() == true) issues += "$owner: contains must not be blank"
+    return HttpCheck(url, codes, contains, headers.orEmpty())
+}
+
+private fun tcpCheck(owner: String, target: String, issues: MutableList<String>): Check? {
+    val match = tcpPattern.matchEntire(target)
+    if (match == null) {
+        issues += "$owner: tcp '$target' must look like host:port or [IPv6]:port"
+        return null
     }
+    val host = match.groupValues[1].ifEmpty { match.groupValues[2] }
+    val port = match.groupValues[3].toInt()
+    if (hostPattern.matches(host).not()) issues += "$owner: '$host' is not a hostname or IP address"
+    if (port !in 1..65535) issues += "$owner: port $port must be between 1 and 65535"
+    return TcpCheck(host, port)
+}
 
-    fun checkPort(owner: String, port: Int) {
-        val valid = port in 1..65535
-        if (valid.not()) issues += "$owner: port $port is out of range 1-65535"
+private fun pingCheck(owner: String, host: String, issues: MutableList<String>): Check {
+    if (hostPattern.matches(host).not()) issues += "$owner: ping '$host' is not a hostname or IP address"
+    return PingCheck(host)
+}
+
+private fun validateWebhook(owner: String, webhook: WebhookConfig, issues: MutableList<String>) {
+    validateUrl("$owner: url", webhook.url, issues)
+    validateHeaders(owner, webhook.headers, issues)
+
+    val unknown = placeholdersIn(webhook.body) - PLACEHOLDERS
+    if (unknown.isNotEmpty()) issues += "$owner: unknown placeholders $unknown in body, known are $PLACEHOLDERS"
+
+    // A broken template would otherwise only show when an alert is due. The comma catches placeholders without quotes,
+    // the parser accepts a single bare word
+    val sample = renderTemplate(webhook.body, PLACEHOLDERS.associateWith { "a, b" }, escapeJson = true)
+    val brokenJson = webhook.isJson && runCatching { Json.parseToJsonElement(sample) }.isFailure
+    if (brokenJson) issues += "$owner: body is not valid JSON (set the header Content-Type to send something else)"
+}
+
+/** The URL itself is not part of the message, it may carry a token. */
+private fun validateUrl(owner: String, url: String, issues: MutableList<String>) {
+    val valid = urlPattern.matches(url) && runCatching { Url(url) }.isSuccess
+    if (valid.not()) issues += "$owner must be an http:// or https:// URL without spaces"
+}
+
+private fun validateHeaders(owner: String, headers: Map<String, String>, issues: MutableList<String>) {
+    headers.forEach { (name, value) ->
+        val valid = name.isNotEmpty() && runCatching {
+            HttpHeaders.checkHeaderName(name)
+            HttpHeaders.checkHeaderValue(value)
+        }.isSuccess
+        if (valid.not()) issues += "$owner: header '$name' has an invalid name or value"
     }
-
-    fun checkUrl(owner: String, url: String) {
-        if (url.isBlank()) issues += "$owner: url must not be blank"
-        else if (urlPattern.matches(url).not()) issues += "$owner: url must start with http:// or https:// and contain no whitespace"
-    }
-
-    fun checkMethod(owner: String, method: String) {
-        val valid = methodPattern.matches(method)
-        if (valid.not()) issues += "$owner: method '$method' must be an HTTP method name such as GET or POST"
-    }
-
-    checkDuplicates("monitor", config.monitors.map { it.id })
-    checkDuplicates("channel", config.smtpChannels.map { it.id } + config.webhookChannels.map { it.id })
-    checkDuplicates("status page", config.statusPages.map { it.id })
-
-    val monitorIds = config.monitors.map { it.id }.toSet()
-    val channelIds = (config.smtpChannels.map { it.id } + config.webhookChannels.map { it.id }).toSet()
-
-    config.monitors.forEach { monitor ->
-        val owner = "Monitor '${monitor.id}'"
-        checkId("Monitor", monitor.id)
-        if (monitor.intervalSeconds <= 0) issues += "$owner: intervalSeconds must be positive"
-        if (monitor.timeoutSeconds <= 0) issues += "$owner: timeoutSeconds must be positive"
-        val tooSlow = monitor.timeoutSeconds >= monitor.intervalSeconds
-        if (tooSlow) issues += "$owner: timeoutSeconds must be smaller than intervalSeconds"
-
-        val unknownChannels = monitor.notificationChannelIds.orEmpty().filterNot { it in channelIds }
-        if (unknownChannels.isNotEmpty()) issues += "$owner: unknown notificationChannelIds $unknownChannels"
-
-        when (val check = monitor.check) {
-            is HttpCheckConfig -> {
-                checkUrl(owner, check.url)
-                checkMethod(owner, check.method)
-                if (check.expectedStatusCodes.isEmpty()) issues += "$owner: expectedStatusCodes must not be empty"
-                val badCodes = check.expectedStatusCodes.filterNot { it in 100..599 }
-                if (badCodes.isNotEmpty()) issues += "$owner: expectedStatusCodes $badCodes must be between 100 and 599"
-                val regexError = check.bodyRegex?.let { pattern -> runCatching { Regex(pattern) }.exceptionOrNull() }
-                if (regexError != null) issues += "$owner: bodyRegex is invalid (${regexError.message?.lineSequence()?.first()})"
-            }
-            is TcpCheckConfig -> {
-                checkHost(owner, check.host)
-                checkPort(owner, check.port)
-            }
-            is PingCheckConfig -> checkHost(owner, check.host)
-            is DnsCheckConfig -> {
-                checkHost(owner, check.hostname)
-                // ofLiteral parses strictly without a DNS lookup; the check compares by address bytes
-                val ip = check.expectedIp
-                val literal = ip == null || runCatching { InetAddress.ofLiteral(ip) }.isSuccess
-                if (literal.not()) issues += "$owner: expectedIp '$ip' must be an IPv4 or IPv6 address"
-            }
-        }
-    }
-
-    config.smtpChannels.forEach { smtp ->
-        val owner = "SMTP channel '${smtp.id}'"
-        checkId("Channel", smtp.id)
-        if (smtp.host.isBlank()) issues += "$owner: host must not be blank"
-        checkPort(owner, smtp.port)
-        if (smtp.to.isEmpty()) issues += "$owner: 'to' must contain at least one recipient"
-        smtp.to.filterNot { emailPattern.matches(it) }.forEach { issues += "$owner: 'to' contains an invalid e-mail address '$it'" }
-        if (smtp.from.isBlank()) issues += "$owner: 'from' must not be blank"
-        else if (emailPattern.matches(smtp.from).not()) issues += "$owner: 'from' is not a valid e-mail address"
-    }
-
-    config.webhookChannels.forEach { webhook ->
-        val owner = "Webhook channel '${webhook.id}'"
-        checkId("Channel", webhook.id)
-        checkUrl(owner, webhook.url)
-        checkMethod(owner, webhook.method)
-    }
-
-    config.statusPages.forEach { page ->
-        val owner = "Status page '${page.id}'"
-        checkId("Status page", page.id)
-        val unknownMonitors = page.monitorIds.filterNot { it in monitorIds }
-        if (unknownMonitors.isNotEmpty()) issues += "$owner: unknown monitorIds $unknownMonitors"
-        page.basicAuth?.let { auth ->
-            if (auth.username.isBlank()) issues += "$owner: basicAuth.username must not be blank"
-            if (auth.password.isBlank()) issues += "$owner: basicAuth.password must not be blank"
-        }
-    }
-
-    if (config.retentionDays <= 0) issues += "retentionDays must be positive"
-    if (config.flappingThreshold <= 0) issues += "flappingThreshold must be positive"
-    if (config.heartbeatGapMinutesThreshold <= 0) issues += "heartbeatGapMinutesThreshold must be positive"
-    checkPort("webPort", config.webPort)
-    if (config.webHost.isBlank()) issues += "webHost must not be blank"
-
-    return issues
+    val contentType = headers.entries.firstOrNull { it.key.equals(HttpHeaders.ContentType, ignoreCase = true) }?.value
+    if (contentType != null && runCatching { ContentType.parse(contentType) }.isFailure) issues += "$owner: the header Content-Type is invalid"
 }

@@ -1,0 +1,13 @@
+{
+  "title": "My Homelab",
+  "dataDir": "/var/lib/argos",
+  "monitors": [
+    { "name": "Website", "http": "https://www.example.com", "contains": "welcome" },
+    { "name": "App behind login", "http": "https://app.example.com", "status": [302] },
+    { "name": "SSH", "tcp": "server.example.com:22" },
+    { "name": "Router", "ping": "192.168.1.1", "public": false }
+  ],
+  "webhooks": [
+    { "url": "http://127.0.0.1:8080/hook", "headers": { "X-API-Key": "replace-with-the-knot-api-key" } }
+  ]
+}

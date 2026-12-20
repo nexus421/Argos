@@ -1,7 +1,6 @@
 package bayern.kickner.argos.checks
 
-import bayern.kickner.argos.db.connectDatabase
-import bayern.kickner.argos.db.dbRead
+import bayern.kickner.argos.state.StateStore
 import bayern.kickner.klogger.KLogger
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -31,19 +30,19 @@ class BlockingTimeoutTest : FunSpec({
         (System.currentTimeMillis() - start) shouldBeLessThan 1500
     }
 
-    test("a saturated check pool is reported once the queued call starts, and database reads are not held up by it") {
+    test("a saturated check pool is reported once the queued call starts, and saving the state is not held up by it") {
         val logged = Collections.synchronizedList(mutableListOf<String>())
         KLogger.configure { logToCustom { _, _, message -> logged += message } }
-        val db = connectDatabase(Files.createTempDirectory("argos-blocking").toFile().absolutePath)
+        val store = StateStore.open(Files.createTempDirectory("argos-blocking").toString())
 
         coroutineScope {
             // Every check thread is stuck in a "DNS lookup"; the extra call has to wait for a free one
             val stuck = (1..CHECK_THREADS).map { async { blockingWithTimeout(5000) { Thread.sleep(2500) } } }
             val queued = async { blockingWithTimeout(5000) { "ran" } }
 
-            val readStart = System.currentTimeMillis()
-            dbRead(db.database) { 1 } shouldBe 1
-            (System.currentTimeMillis() - readStart) shouldBeLessThan 1000
+            val saveStart = System.currentTimeMillis()
+            store.save()
+            (System.currentTimeMillis() - saveStart) shouldBeLessThan 1000
 
             queued.await() shouldBe "ran"
             stuck.awaitAll()
@@ -53,7 +52,6 @@ class BlockingTimeoutTest : FunSpec({
         val warnings = logged.filter { it.contains("saturated") }
         warnings.shouldNotBeEmpty()
         warnings.forEach { it shouldContain "$CHECK_THREADS" }
-        db.close()
     }
 
     test("no saturation warning while threads are free") {

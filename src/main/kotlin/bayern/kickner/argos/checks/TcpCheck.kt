@@ -1,27 +1,27 @@
 package bayern.kickner.argos.checks
 
-import bayern.kickner.argos.config.TcpCheckConfig
+import bayern.kickner.argos.config.TcpCheck
 import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
- * Attempts a TCP socket connection to [config] within [timeoutSeconds]. The timeout covers name
+ * Attempts a TCP socket connection to [check] within [timeoutSeconds]. The timeout covers name
  * resolution as well, which `Socket.connect`'s own timeout does not.
  *
- * @param config TCP check target host and port.
+ * @param check TCP check target host and port.
  * @param timeoutSeconds Connection timeout in seconds.
  * @return [CheckResult] indicating connection outcome and latency.
  */
-suspend fun executeTcpCheck(config: TcpCheckConfig, timeoutSeconds: Long): CheckResult {
+suspend fun executeTcpCheck(check: TcpCheck, timeoutSeconds: Long): CheckResult {
     val startNanos = System.nanoTime()
     val timeoutMillis = timeoutSeconds.secondsToMillis()
     val attempt = blockingWithTimeout(timeoutMillis) {
         runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(config.host, config.port), timeoutMillis.toInt())
+                socket.connect(InetSocketAddress(check.host, check.port), timeoutMillis.toInt())
             }
         }
-    } ?: return CheckResult(false, elapsedMillisSince(startNanos), "Connection to ${config.host}:${config.port} timed out after $timeoutSeconds s")
+    } ?: return CheckResult(false, elapsedMillisSince(startNanos), "Connection to ${check.host}:${check.port} timed out after $timeoutSeconds s")
 
     return attempt.fold(
         onSuccess = { CheckResult(true, elapsedMillisSince(startNanos), null) },
