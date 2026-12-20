@@ -8,25 +8,23 @@ import io.ktor.client.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "Notifier"
 
 /** Pauses between attempts: four tries spread over about 100 s ride out a short hiccup. */
-val DEFAULT_RETRY_DELAYS_MILLIS: List<Long> = listOf(10_000L, 30_000L, 60_000L)
+val DEFAULT_RETRY_DELAYS: List<Duration> = listOf(10.seconds, 30.seconds, 60.seconds)
 
 /**
  * Upper bound of one attempt. Generous on purpose: KNot sends the mail inside the request and may need about 50 s with
  * a slow SMTP server. A shorter limit would repeat a delivery that still succeeds and send the mail twice.
  */
-const val WEBHOOK_TIMEOUT_MILLIS = 60_000L
+val WEBHOOK_TIMEOUT = 60.seconds
 
 /**
  * One message for the webhooks.
@@ -49,8 +47,8 @@ class Notifier(
     private val webhooks: List<WebhookConfig>,
     private val httpClient: HttpClient,
     private val scope: CoroutineScope,
-    private val retryDelaysMillis: List<Long> = DEFAULT_RETRY_DELAYS_MILLIS,
-    private val timeoutMillis: Long = WEBHOOK_TIMEOUT_MILLIS
+    private val retryDelays: List<Duration> = DEFAULT_RETRY_DELAYS,
+    private val timeout: Duration = WEBHOOK_TIMEOUT
 ) {
     private val failing = ConcurrentHashMap.newKeySet<Int>()
 
@@ -74,16 +72,19 @@ class Notifier(
     }
 
     private suspend fun deliver(name: String, webhook: WebhookConfig, alert: Alert): Boolean {
-        val attempts = retryDelaysMillis.size + 1
+        val attempts = retryDelays.size + 1
         for (attempt in 1..attempts) {
             val problem = runCatching { post(webhook, alert) }.rethrowCancellation().getOrElse { it.message ?: it::class.simpleName }
             if (problem == null) return true
 
-            val wait = retryDelaysMillis.getOrNull(attempt - 1)
+            val wait = retryDelays.getOrNull(attempt - 1)
             if (wait == null) {
                 staticLog(KLogger.Level.ERROR, TAG) { "$name: '${alert.subject}' failed after $attempts attempt(s), giving up: $problem" }
             } else {
-                staticLog(KLogger.Level.WARN, TAG) { "$name: '${alert.subject}' failed (attempt $attempt of $attempts), next try in ${wait / 1000} s: $problem" }
+                staticLog(
+                    KLogger.Level.WARN,
+                    TAG
+                ) { "$name: '${alert.subject}' failed (attempt $attempt of $attempts), next try in ${wait.inWholeSeconds} s: $problem" }
                 delay(wait)
             }
         }
@@ -94,14 +95,14 @@ class Notifier(
     private suspend fun post(webhook: WebhookConfig, alert: Alert): String? {
         val values = mapOf("subject" to alert.subject, "body" to alert.body, "status" to alert.status, "monitor" to alert.monitor)
         val body = renderTemplate(webhook.body, values, escapeJson = webhook.isJson)
-        val status = withTimeoutOrNull(timeoutMillis) {
+        val status = withTimeoutOrNull(timeout) {
             httpClient.post(webhook.url) {
                 webhook.headers
                     .filterKeys { it.equals(HttpHeaders.ContentType, ignoreCase = true).not() }
                     .forEach { (name, value) -> header(name, value) }
                 setBody(TextContent(body, ContentType.parse(webhook.contentType)))
             }.status
-        } ?: return "no answer within ${timeoutMillis / 1000} s"
+        } ?: return "no answer within ${timeout.inWholeSeconds} s"
         return if (status.isSuccess()) null else "HTTP ${status.value}"
     }
 }

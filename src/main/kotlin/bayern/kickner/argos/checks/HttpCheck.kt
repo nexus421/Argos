@@ -12,6 +12,7 @@ import io.ktor.utils.io.*
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.readByteArray
+import kotlin.time.Duration.Companion.seconds
 
 /** Bytes of a response searched for `contains`, protects the heap against huge responses. */
 const val HTTP_BODY_LIMIT_BYTES = 1024 * 1024
@@ -35,7 +36,7 @@ val sharedHttpClient: HttpClient by lazy {
 suspend fun executeHttpCheck(check: HttpCheck, timeoutSeconds: Long, client: HttpClient = sharedHttpClient): CheckResult {
     val startNanos = System.nanoTime()
     return runCatching {
-        withTimeout(timeoutSeconds.secondsToMillis()) {
+        withTimeout(timeoutSeconds.seconds) {
             client.prepareGet(check.url) {
                 check.headers.forEach { (name, value) -> header(name, value) }
             }.execute { response -> problemOf(check, response) }

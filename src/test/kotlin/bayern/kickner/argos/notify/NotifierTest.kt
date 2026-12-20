@@ -11,12 +11,11 @@ import io.ktor.client.*
 import io.ktor.client.engine.mock.*
 import io.ktor.client.request.*
 import io.ktor.http.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.job
-import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.*
 import java.util.*
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 private val alert = Alert("DOWN", "Web \"1\"", "Web is DOWN", "Reason: x\nSecond line")
 
@@ -29,8 +28,12 @@ private class Endpoint(private val answer: suspend (host: String, attempt: Int) 
     })
     val scope = CoroutineScope(SupervisorJob())
 
-    fun notifier(vararg webhooks: WebhookConfig, retries: List<Long> = listOf(1, 1, 1), timeoutMillis: Long = 5_000) =
-        Notifier(webhooks.toList(), client, scope, retries, timeoutMillis)
+    fun notifier(
+        vararg webhooks: WebhookConfig,
+        retries: List<Duration> = List(3) { 1.milliseconds },
+        timeout: Duration = 5.seconds
+    ) =
+        Notifier(webhooks.toList(), client, scope, retries, timeout)
 
     suspend fun await() = scope.coroutineContext.job.children.toList().joinAll()
 }
@@ -84,7 +87,9 @@ class NotifierTest : FunSpec({
 
     test("an UP never overtakes the DOWN that is still being retried") {
         val endpoint = Endpoint { _, attempt -> if (attempt < 3) HttpStatusCode.BadGateway else HttpStatusCode.OK }
-        val notifier = endpoint.notifier(WebhookConfig("http://knot/hook", body = """{"s": "{{status}}"}"""), retries = listOf(50, 50, 50))
+        val notifier = endpoint.notifier(
+            WebhookConfig("http://knot/hook", body = """{"s": "{{status}}"}"""),
+            retries = List(3) { 50.milliseconds })
         notifier.send(alert)
         notifier.send(alert.copy(status = "UP"))
         endpoint.await()
@@ -104,12 +109,16 @@ class NotifierTest : FunSpec({
         notifier.isFailing shouldBe false
     }
 
-    test("an endpoint that never answers counts as failed") {
+    test("an endpoint that never answers counts as failed, the log names the limits in seconds") {
+        val logged = Collections.synchronizedList(mutableListOf<String>())
+        KLogger.configure { logToCustom { _, _, message -> logged += message } }
         val endpoint = Endpoint { _, _ -> delay(60_000); HttpStatusCode.OK }
-        val notifier = endpoint.notifier(WebhookConfig("http://knot/hook"), retries = emptyList(), timeoutMillis = 100)
+        val notifier =
+            endpoint.notifier(WebhookConfig("http://knot/hook"), retries = listOf(1.seconds), timeout = 1.seconds)
         notifier.send(alert)
         endpoint.await()
 
         notifier.isFailing shouldBe true
+        logged.joinToString() shouldContain "next try in 1 s: no answer within 1 s"
     }
 })

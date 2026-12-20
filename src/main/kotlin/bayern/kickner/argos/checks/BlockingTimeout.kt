@@ -2,11 +2,8 @@ package bayern.kickner.argos.checks
 
 import bayern.kickner.klogger.KLogger
 import bayern.kickner.klogger.staticLog
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.*
+import kotlin.time.Duration.Companion.milliseconds
 
 private const val TAG = "BlockingTimeout"
 
@@ -38,7 +35,7 @@ suspend fun <T> blockingWithTimeout(timeoutMillis: Long, block: () -> T): T? {
         }
         block()
     }
-    return withTimeoutOrNull(timeoutMillis) { deferred.await() }
+    return withTimeoutOrNull(timeoutMillis.milliseconds) { deferred.await() }
 }
 
 /**
