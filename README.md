@@ -90,7 +90,8 @@ The status page is on `http://127.0.0.1:8081`. As a service with systemd see [De
 ## Why Argos
 
 Argos does one thing: it tells you when one of your services is down. It is reduced to what that needs and aims to be
-simple, stable and reliable.
+simple, stable and reliable. It replaced Kuvasz, which was too complex for what it does: a heavy database behind a
+simple uptime check.
 
 It is named after Argos Panoptes, the giant of Greek mythology with a hundred eyes who never closed all of them at
 once.
